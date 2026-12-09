@@ -1,5 +1,4 @@
 #include <3ds.h>
-#include <curl/curl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,37 +41,81 @@ static int buf_add(Buf *b, const char *p, size_t n) {
     return 1;
 }
 
-/* ---------- HTTP取得 ---------- */
-static size_t write_cb(char *p, size_t s, size_t n, void *u) {
-    Buf *b = (Buf *)u;
-    size_t len = s * n;
-    if (b->n + len <= MAX_BODY) buf_add(b, p, len); /* 超過分は切り捨て */
-    return len;
-}
+/* ---------- HTTP取得 (libctru httpc) ---------- */
+static int fetch(const char *url0, Buf *out) {
+    char url[URL_MAX * 2];
+    snprintf(url, sizeof url, "%s", url0);
+    u8 *chunk = malloc(0x4000);
+    if (!chunk) { snprintf(status, sizeof status, "out of memory"); return 0; }
 
-static int fetch(const char *url, Buf *out) {
-    CURL *c = curl_easy_init();
-    if (!c) { snprintf(status, sizeof status, "curl init failed"); return 0; }
-    curl_easy_setopt(c, CURLOPT_URL, url);
-    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
-    curl_easy_setopt(c, CURLOPT_WRITEDATA, out);
-    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
-    curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.1");
-    /* v1: CA証明書を同梱していないので検証を無効化(後で直す) */
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
-    CURLcode r = curl_easy_perform(c);
-    long code = 0;
-    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_cleanup(c);
-    if (r != CURLE_OK) {
-        snprintf(status, sizeof status, "Error: %s", curl_easy_strerror(r));
-        return 0;
+    for (int hop = 0; hop < 6; hop++) {
+        httpcContext ctx;
+        Result rc = httpcOpenContext(&ctx, HTTPC_METHOD_GET, url, 1);
+        if (R_FAILED(rc)) {
+            snprintf(status, sizeof status, "open failed: %08lX", (unsigned long)rc);
+            free(chunk);
+            return 0;
+        }
+        httpcSetSSLOpt(&ctx, SSLCOPT_DisableVerify); /* v1: 証明書検証なし */
+        httpcSetKeepAlive(&ctx, HTTPC_KEEPALIVE_ENABLED);
+        httpcAddRequestHeaderField(&ctx, "User-Agent", "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.1");
+        httpcAddRequestHeaderField(&ctx, "Connection", "Keep-Alive");
+
+        rc = httpcBeginRequest(&ctx);
+        if (R_FAILED(rc)) {
+            snprintf(status, sizeof status, "request failed: %08lX", (unsigned long)rc);
+            httpcCloseContext(&ctx);
+            free(chunk);
+            return 0;
+        }
+
+        u32 code = 0;
+        httpcGetResponseStatusCode(&ctx, &code);
+
+        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+            char loc[URL_MAX * 2];
+            rc = httpcGetResponseHeader(&ctx, "Location", loc, sizeof loc);
+            httpcCloseContext(&ctx);
+            if (R_FAILED(rc)) {
+                snprintf(status, sizeof status, "redirect without Location");
+                free(chunk);
+                return 0;
+            }
+            if (loc[0] == '/') {
+                /* 相対パスのリダイレクト: スキーム+ホストを付ける */
+                char base[URL_MAX * 2];
+                snprintf(base, sizeof base, "%s", url);
+                char *sch = strstr(base, "://");
+                if (sch) {
+                    char *slash = strchr(sch + 3, '/');
+                    if (slash) *slash = 0;
+                }
+                snprintf(url, sizeof url, "%s%s", base, loc);
+            } else {
+                snprintf(url, sizeof url, "%s", loc);
+            }
+            continue;
+        }
+
+        do {
+            u32 got = 0;
+            rc = httpcDownloadData(&ctx, chunk, 0x4000, &got);
+            if (got && out->n + got <= MAX_BODY) buf_add(out, (const char *)chunk, got);
+        } while (rc == (Result)HTTPC_RESULTCODE_DOWNLOADPENDING);
+
+        httpcCloseContext(&ctx);
+        free(chunk);
+        if (R_FAILED(rc)) {
+            snprintf(status, sizeof status, "download failed: %08lX", (unsigned long)rc);
+            return 0;
+        }
+        snprintf(status, sizeof status, "HTTP %lu, %u bytes", (unsigned long)code, (unsigned)out->n);
+        return 1;
     }
-    snprintf(status, sizeof status, "HTTP %ld, %u bytes", code, (unsigned)out->n);
-    return 1;
+
+    free(chunk);
+    snprintf(status, sizeof status, "too many redirects");
+    return 0;
 }
 
 /* ---------- HTML -> テキスト ---------- */
@@ -318,10 +361,9 @@ int main(void) {
     consoleInit(GFX_TOP, &top);
     consoleInit(GFX_BOTTOM, &bot);
 
-    u32 *soc = memalign(0x1000, SOC_SIZE);
-    if (!soc || R_FAILED(socInit(soc, SOC_SIZE))) {
+    if (R_FAILED(httpcInit(0x100000))) {
         consoleSelect(&top);
-        printf("socInit failed. Press START.\n");
+        printf("httpcInit failed. Press START.\n");
         while (aptMainLoop()) {
             hidScanInput();
             if (hidKeysDown() & KEY_START) break;
@@ -330,7 +372,6 @@ int main(void) {
         gfxExit();
         return 1;
     }
-    curl_global_init(CURL_GLOBAL_DEFAULT);
 
     set_page_text("3DS Browser v0.1\n\nPress A to enter a URL.\n\nNote: only ASCII text is shown in this version.");
 
@@ -372,9 +413,7 @@ int main(void) {
         present();
     }
 
-    curl_global_cleanup();
-    socExit();
-    free(soc);
+    httpcExit();
     free(page.d);
     free(lines);
     gfxExit();
