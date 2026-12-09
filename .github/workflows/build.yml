@@ -12,7 +12,13 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install libraries
-        run: dkp-pacman -Sy --noconfirm 3ds-curl 3ds-mbedtls 3ds-zlib
+        run: |
+          for i in 1 2 3 4 5; do
+            dkp-pacman -Sy --noconfirm 3ds-curl 3ds-mbedtls 3ds-zlib && exit 0
+            echo "retry $i"
+            sleep 30
+          done
+          exit 1
 
       - name: Build
         run: make
