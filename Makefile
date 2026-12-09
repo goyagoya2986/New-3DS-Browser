@@ -16,7 +16,7 @@ CFLAGS   := -g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH) \
             -D__3DS__ -I$(PORTLIBS_3DS)/include -I$(CTRULIB)/include
 LDFLAGS  := -specs=3dsx.specs -g $(ARCH) \
             -L$(PORTLIBS_3DS)/lib -L$(CTRULIB)/lib
-LIBS     := -lctru -lm
+LIBS     := -lcitro2d -lcitro3d -lctru -lm
 
 .PHONY: all clean
 
