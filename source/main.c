@@ -59,7 +59,7 @@ static int hcount, hpos = -1;
 
 /* ---------- テキスト解析のヘルパー ---------- */
 static const char *parse_line(C2D_Text *t, C2D_TextBuf b, const char *s) {
-    return font ? C2D_TextFontParseLine(t, font, b, 0, s) : C2D_TextParseLine(t, b, 0, s);
+    return font ? C2D_TextFontParseLine(t, font, b, s, 0) : C2D_TextParseLine(t, b, s, 0);
 }
 
 static unsigned utf8_dec(const char *p, int *len) {
