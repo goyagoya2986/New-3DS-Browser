@@ -14,7 +14,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install dependencies
         run: |
-          find /opt/devkitpro/pacman/etc -type f -exec sed -i 's|pkg.devkitpro.org|downloads.devkitpro.org|g' {} +
+          find /opt/devkitpro/pacman/etc -type f -exec sed -i 's|https://pkg.devkitpro.org|https://mirror.ghidra-sre.org/devkitpro|g' {} +
+          find /opt/devkitpro/pacman/etc -type f -exec sed -i 's|https://downloads.devkitpro.org|https://mirror.ghidra-sre.org/devkitpro|g' {} +
           dkp-pacman -Syu --noconfirm 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib 3ds-libwebp
       - name: Build
         run: make
