@@ -1,63 +1,90 @@
 #include <3ds.h>
 #include <citro2d.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#define STBI_NO_STDIO
+#include "stb_image.h"
 #include "html.h"
 #include "charset.h"
 
+#define W0 440.0f              /* レイアウト幅(ページの論理ピクセル) */
+#define CANVAS_W 400.0f        /* 上画面の幅 */
+#define CANVAS_H 480.0f        /* 上画面+下画面の高さ */
+#define BAR_H 40.0f            /* 下画面の操作バーの高さ */
 #define MAX_BODY (2 * 1024 * 1024)
+#define MAX_IMG_BYTES (1500 * 1000)
+#define MAX_TEX_SIDE 512
+#define MAX_TEX_TOTAL (10 * 1024 * 1024)
+#define MAX_IMG_PIXELS 1600000LL
 #define URL_MAX 1024
 #define HIST_MAX 32
-#define MAX_RUNS 800
 
 #define COL_BG    C2D_Color32(255, 255, 255, 255)
 #define COL_TEXT  C2D_Color32(20, 20, 20, 255)
 #define COL_LINK  C2D_Color32(0, 70, 200, 255)
-#define COL_SELBG C2D_Color32(0, 70, 200, 255)
-#define COL_SELTX C2D_Color32(255, 255, 255, 255)
+#define COL_SELBG C2D_Color32(255, 235, 140, 255)
 #define COL_BAR   C2D_Color32(150, 150, 150, 255)
-#define COL_UIBG  C2D_Color32(235, 238, 245, 255)
-#define COL_BTN   C2D_Color32(70, 90, 140, 255)
-#define COL_BTNP  C2D_Color32(40, 55, 100, 255)
-#define COL_BTNTX C2D_Color32(255, 255, 255, 255)
+#define COL_PH    C2D_Color32(225, 225, 225, 255)
+#define COL_BORD  C2D_Color32(110, 110, 110, 255)
+#define COL_FIELD C2D_Color32(255, 255, 255, 255)
+#define COL_BTNBG C2D_Color32(228, 232, 240, 255)
+#define COL_TB    C2D_Color32(55, 70, 110, 255)
+#define COL_TBP   C2D_Color32(30, 40, 75, 255)
+#define COL_TBTX  C2D_Color32(255, 255, 255, 255)
 
 /* ---------- グローバル ---------- */
 static C2D_Font font;
-static C2D_TextBuf runBuf, uiBuf, dynBuf, measBuf;
+static C2D_TextBuf pageBuf, uiBuf, barBuf, measBuf;
 static C3D_RenderTarget *topT, *botT;
 
-static Buf page;
-static LinkList links;
-static char page_title[128];
+static Doc doc;
 static char cur_url[URL_MAX];
 static char status[160];
 
-typedef struct { int start, end; } Line;
-static Line *lines;
-static int nlines, linecap;
-
 static float cpw[0x10000];
-static float baseH = 30.0f;
-static float fscale = 0.5f;
-static float lineH = 17.0f;
-static int visRows = 14;
-static int scroll_y;
-static int sel = -1;
-static int view_dirty = 1;
+static float baseH = 30.0f;   /* scale=1.0 の行高 */
+static float S0 = 0.53f;      /* レイアウト時の基本スケール */
+static float zoom = CANVAS_W / W0, panx, pany;
+static int sel = -1;          /* 選択中のリンク */
+static int show_bar = 1;
 static int ui_dirty = 1;
 
-typedef struct { C2D_Text t; float x, w; int row, link; } Run;
-static Run runs[MAX_RUNS];
-static int nruns;
+/* ---------- レイアウト結果 ---------- */
+enum { BK_TEXT, BK_IMG, BK_INPUT };
+typedef struct { float x, y, w, h; int item, off, len; unsigned char kind; } Box;
+typedef struct { int first, last; float y, h; } LLine;
+static Box *boxes;  static int nboxes, boxcap;
+static LLine *lls;  static int nll, llcap;
+static float page_h;
+static C2D_Text *btx;
+static unsigned char *bpar;
+static int *lfb;    /* リンクごとの最初のBox */
 
-typedef struct { char url[URL_MAX]; int scroll; } Hist;
+static struct { float y, x, lineh, gap; int has, first, align, any; } L;
+
+/* ---------- 画像 ---------- */
+typedef struct {
+    int st;               /* 0=待機 1=成功 2=失敗 */
+    int ow, oh;           /* 元画像サイズ */
+    C3D_Tex tex;
+    Tex3DS_SubTexture sub;
+    C2D_Image im;
+} ImgSt;
+static ImgSt *ist;
+static int nist, img_next;
+static size_t tex_total;
+static int need_relayout;
+
+/* ---------- 履歴 ---------- */
+typedef struct { char url[URL_MAX]; float panx, pany, zoom; } Hist;
 static Hist hist[HIST_MAX];
 static int hcount, hpos = -1;
 
-/* ---------- テキスト解析のヘルパー ---------- */
+/* ---------- 文字 ---------- */
 static const char *parse_line(C2D_Text *t, C2D_TextBuf b, const char *s) {
     return font ? C2D_TextFontParseLine(t, font, b, s, 0) : C2D_TextParseLine(t, b, s, 0);
 }
@@ -78,7 +105,6 @@ static unsigned utf8_dec(const char *p, int *len) {
     return '?';
 }
 
-/* 1文字の幅(scale=1.0時)。結果はキャッシュする */
 static float cp_width(unsigned cp) {
     if (cp >= 0x10000) cp = 0xFFFD;
     if (cpw[cp] < 0) {
@@ -94,135 +120,298 @@ static float cp_width(unsigned cp) {
     return cpw[cp];
 }
 
-static void update_metrics(void) {
-    lineH = baseH * fscale + 2.0f;
-    visRows = (int)(240.0f / lineH);
-    if (visRows < 1) visRows = 1;
+static float text_w(const char *s, int len, float sz) {
+    float w = 0;
+    for (int i = 0; i < len;) {
+        int l;
+        unsigned cp = utf8_dec(s + i, &l);
+        w += cp_width(cp) * sz;
+        i += l;
+    }
+    return w;
 }
 
-/* ---------- 折り返し ---------- */
-static void add_line(int s, int e) {
-    if (nlines >= linecap) {
-        int nc = linecap ? linecap * 2 : 512;
-        Line *t = realloc(lines, (size_t)nc * sizeof(Line));
-        if (!t) return;
-        lines = t; linecap = nc;
+/* ---------- レイアウト ---------- */
+static Box *add_box(float x, float w, float h, int item, int off, int len, int kind) {
+    if (nboxes >= boxcap) {
+        int nc = boxcap ? boxcap * 2 : 1024;
+        Box *t = realloc(boxes, (size_t)nc * sizeof(Box));
+        if (!t) return NULL;
+        boxes = t; boxcap = nc;
     }
-    lines[nlines].start = s;
-    lines[nlines].end = e;
-    nlines++;
+    Box *b = &boxes[nboxes++];
+    b->x = x; b->y = 0; b->w = w; b->h = h;
+    b->item = item; b->off = off; b->len = len; b->kind = (unsigned char)kind;
+    if (kind == BK_TEXT) h += 2.0f;
+    if (h > L.lineh) L.lineh = h;
+    return b;
+}
+
+static void start_line(int align) {
+    L.has = 1; L.x = 0; L.lineh = 0; L.first = nboxes; L.align = align;
+    if (L.gap > 0 && L.any) L.y += L.gap;
+    L.gap = 0;
+}
+
+static void finish_line(void) {
+    if (!L.has) return;
+    if (nboxes > L.first) {
+        Box *lb = &boxes[nboxes - 1];
+        if (lb->kind == BK_TEXT && lb->len > 0 && doc.text.d[lb->off + lb->len - 1] == ' ') {
+            lb->len--;
+            lb->w -= cp_width(' ') * S0 * doc.items[lb->item].size;
+            if (lb->w < 0) lb->w = 0;
+        }
+        float used = 0;
+        for (int i = L.first; i < nboxes; i++)
+            if (boxes[i].x + boxes[i].w > used) used = boxes[i].x + boxes[i].w;
+        float shift = L.align == 1 ? (W0 - used) / 2 : L.align == 2 ? W0 - used : 0;
+        if (shift < 0) shift = 0;
+        for (int i = L.first; i < nboxes; i++) {
+            boxes[i].x += shift;
+            boxes[i].y = L.y + (L.lineh - boxes[i].h) / 2;
+        }
+    }
+    if (L.lineh <= 0) L.lineh = baseH * S0 + 2.0f;
+    if (nll >= llcap) {
+        int nc = llcap ? llcap * 2 : 256;
+        LLine *t = realloc(lls, (size_t)nc * sizeof(LLine));
+        if (!t) { L.has = 0; return; }
+        lls = t; llcap = nc;
+    }
+    lls[nll].first = L.first; lls[nll].last = nboxes; lls[nll].y = L.y; lls[nll].h = L.lineh;
+    nll++;
+    L.y += L.lineh;
+    L.has = 0;
+    L.any = 1;
+}
+
+static void place_text(int idx, int off, int len) {
+    const Item *it = &doc.items[idx];
+    float sz = S0 * it->size;
+    const char *t = doc.text.d;
+    int i = off, end = off + len;
+    while (i < end) {
+        if (!L.has) start_line(it->align);
+        int fs = i, j = i, bvalid = 0, bend = 0, bnext = 0, cut = -1, nexti = -1;
+        float fx = L.x;
+        while (j < end) {
+            int l;
+            unsigned cp = utf8_dec(t + j, &l);
+            float w = cp_width(cp) * sz;
+            if (cp == ' ' && L.x == 0 && j == fs) { j += l; i = j; fs = j; fx = L.x; continue; }
+            if (L.x + w > W0 + 0.01f && (j > fs || L.x > 0)) {
+                if (bvalid && bend > fs) { cut = bend; nexti = bnext; }
+                else if (fx > 0) { cut = fs; nexti = fs; }
+                else if (j > fs) { cut = j; nexti = j; }
+                else { cut = fs; nexti = fs; }
+                break;
+            }
+            L.x += w;
+            if (cp == ' ') { bvalid = 1; bend = j; bnext = j + l; }
+            else if (cp >= 0x3000) { bvalid = 1; bend = j + l; bnext = j + l; }
+            j += l;
+        }
+        int overflow = cut >= 0;
+        if (!overflow) { cut = j; nexti = j; }
+        if (cut > fs) {
+            float w = text_w(t + fs, cut - fs, sz);
+            add_box(fx, w, baseH * sz, idx, fs, cut - fs, BK_TEXT);
+            L.x = fx + w;
+        } else L.x = fx;
+        i = nexti;
+        if (overflow) finish_line();
+        if (!overflow && j >= end) break;
+    }
+}
+
+static void img_size(int ii, float *dw, float *dh) {
+    const Img *im = &doc.imgs[ii];
+    const ImgSt *s = &ist[ii];
+    float w, h;
+    if (s->st == 1) {
+        float ow = (float)s->ow, oh = (float)s->oh;
+        if (im->w > 0 && im->h > 0) { w = (float)im->w; h = (float)im->h; }
+        else if (im->w > 0) { w = (float)im->w; h = w * oh / ow; }
+        else if (im->h > 0) { h = (float)im->h; w = h * ow / oh; }
+        else { w = ow; h = oh; }
+    } else {
+        w = im->w > 0 ? (float)im->w : 32.0f;
+        h = im->h > 0 ? (float)im->h : 32.0f;
+    }
+    if (w > W0) { h = h * W0 / w; w = W0; }
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    *dw = w; *dh = h;
+}
+
+static void place_img(int idx) {
+    const Item *it = &doc.items[idx];
+    int ii = it->a;
+    if (ist[ii].st == 2) {   /* 失敗: altテキストを代わりに表示 */
+        if (doc.imgs[ii].alt_len > 0) place_text(idx, doc.imgs[ii].alt_off, doc.imgs[ii].alt_len);
+        return;
+    }
+    float dw, dh;
+    img_size(ii, &dw, &dh);
+    if (!L.has) start_line(it->align);
+    if (L.x > 0 && L.x + dw > W0) { finish_line(); start_line(it->align); }
+    add_box(L.x, dw, dh, idx, 0, 0, BK_IMG);
+    L.x += dw + 2.0f;
+}
+
+static void place_input(int idx) {
+    const Item *it = &doc.items[idx];
+    const Input *in = &doc.inputs[it->a];
+    float sz = S0;
+    float w, h = baseH * sz + 10.0f;
+    if (in->type == 'T' || in->type == 'P') {
+        int n = in->size > 0 ? in->size : 20;
+        w = n * cp_width('0') * sz + 12.0f;
+        if (w < 70) w = 70;
+        if (w > W0 - 4) w = W0 - 4;
+    } else {
+        const char *v = in->value ? in->value : "";
+        w = text_w(v, (int)strlen(v), sz) + 22.0f;
+        if (w > W0 - 4) w = W0 - 4;
+    }
+    if (!L.has) start_line(it->align);
+    if (L.x > 0 && L.x + w > W0) { finish_line(); start_line(it->align); }
+    add_box(L.x, w, h, idx, 0, 0, BK_INPUT);
+    L.x += w + 4.0f;
 }
 
 static void layout(void) {
-    nlines = 0;
-    const char *t = page.d;
-    int n = (int)page.n;
-    if (!t) return;
-    const float maxw = 394.0f;
-    int pos = 0;
-    while (pos < n) {
-        int ls = pos, i = pos, end = -1, next = -1;
-        int bvalid = 0, bend = 0, bnext = 0;
-        float x = 0;
-        while (i < n) {
-            if (t[i] == '\n') { end = i; next = i + 1; break; }
-            int len;
-            unsigned cp = utf8_dec(t + i, &len);
-            float w = cp_width(cp) * fscale;
-            if (x + w > maxw && i > ls) {
-                if (bvalid && bend > ls) { end = bend; next = bnext; }
-                else { end = i; next = i; }
-                break;
-            }
-            if (cp == ' ') { bvalid = 1; bend = i; bnext = i + 1; }
-            else if (cp >= 0x3000) { bvalid = 1; bend = i + len; bnext = i + len; }
-            x += w;
-            i += len;
-        }
-        if (end < 0) { end = n; next = n; }
-        add_line(ls, end);
-        pos = next;
-    }
-}
-
-static int line_of(int off) {
-    int lo = 0, hi = nlines - 1, ans = 0;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        if (lines[mid].start <= off) { ans = mid; lo = mid + 1; }
-        else hi = mid - 1;
-    }
-    return ans;
-}
-
-static int first_link_after(int pos) {
-    int lo = 0, hi = links.n - 1, ans = links.n;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        if (links.v[mid].e > pos) { ans = mid; hi = mid - 1; }
-        else lo = mid + 1;
-    }
-    return ans;
-}
-
-static void clamp_scroll(void) {
-    int maxs = nlines > visRows ? nlines - visRows : 0;
-    if (scroll_y > maxs) scroll_y = maxs;
-    if (scroll_y < 0) scroll_y = 0;
-}
-
-static void relayout(void) {
-    int off = (nlines > 0 && scroll_y < nlines) ? lines[scroll_y].start : 0;
-    layout();
-    scroll_y = nlines ? line_of(off) : 0;
-    clamp_scroll();
-    view_dirty = 1;
-}
-
-/* 見えている行の描画用テキスト(色分けの区間ごと)を作る */
-static void rebuild_view(void) {
-    C2D_TextBufClear(runBuf);
-    nruns = 0;
-    for (int row = 0; row < visRows + 1 && scroll_y + row < nlines; row++) {
-        Line L = lines[scroll_y + row];
-        int pos = L.start;
-        float x = 2.0f;
-        int li = first_link_after(pos);
-        while (pos < L.end && nruns < MAX_RUNS) {
-            int runEnd, lk = -1;
-            if (li < links.n && links.v[li].s <= pos) {
-                lk = li;
-                runEnd = links.v[li].e < L.end ? links.v[li].e : L.end;
+    nboxes = 0; nll = 0;
+    memset(&L, 0, sizeof L);
+    for (int i = 0; i < doc.nitems; i++) {
+        const Item *it = &doc.items[i];
+        switch (it->type) {
+        case IT_TEXT: place_text(i, it->a, it->b); break;
+        case IT_IMG:  place_img(i); break;
+        case IT_INPUT: place_input(i); break;
+        case IT_BREAK:
+            if (it->a == 1) {
+                if (L.has) finish_line();
+                else {
+                    if (L.gap > 0 && L.any) { L.y += L.gap; L.gap = 0; }
+                    L.y += baseH * S0 * it->size + 2.0f;
+                    L.any = 1;
+                }
             } else {
-                runEnd = (li < links.n && links.v[li].s < L.end) ? links.v[li].s : L.end;
+                if (L.has) finish_line();
+                float g = (float)it->b * baseH * S0 * 0.7f;
+                if (g > L.gap) L.gap = g;
             }
-            if (runEnd <= pos) runEnd = L.end;
-            char tmp[1024];
-            int len = runEnd - pos;
-            if (len > 1023) {
-                len = 1023;
-                while (len > 0 && ((unsigned char)page.d[pos + len] & 0xC0) == 0x80) len--;
-            }
-            memcpy(tmp, page.d + pos, (size_t)len);
-            tmp[len] = 0;
-            Run *r = &runs[nruns];
-            if (parse_line(&r->t, runBuf, tmp)) {
-                float w = 0, h = 0;
-                C2D_TextOptimize(&r->t);
-                C2D_TextGetDimensions(&r->t, fscale, fscale, &w, &h);
-                r->x = x; r->w = w; r->row = row; r->link = lk;
-                nruns++;
-                x += w;
-            }
-            pos = runEnd;
-            if (lk >= 0) li++;
+            break;
         }
     }
-    view_dirty = 0;
+    finish_line();
+    page_h = L.y;
+
+    free(btx); free(bpar); free(lfb);
+    btx = calloc((size_t)(nboxes ? nboxes : 1), sizeof(C2D_Text));
+    bpar = calloc((size_t)(nboxes ? nboxes : 1), 1);
+    lfb = malloc((size_t)(doc.nlinks ? doc.nlinks : 1) * sizeof(int));
+    for (int i = 0; i < doc.nlinks; i++) lfb[i] = -1;
+    for (int b = 0; b < nboxes; b++) {
+        int lk = doc.items[boxes[b].item].link;
+        if (lk >= 0 && lk < doc.nlinks && lfb[lk] < 0) lfb[lk] = b;
+    }
+    C2D_TextBufClear(pageBuf);
+}
+
+/* 表示位置を保ったまま再レイアウト */
+static void relayout_keep(void) {
+    int aitem = -1;
+    float adel = 0;
+    if (nll > 0 && pany > 0) {
+        float wy = pany / zoom;
+        int lo = 0, hi = nll - 1, ans = 0;
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            if (lls[mid].y <= wy) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+        }
+        if (lls[ans].last > lls[ans].first) {
+            aitem = boxes[lls[ans].first].item;
+            adel = wy - lls[ans].y;
+        }
+    }
+    layout();
+    if (aitem >= 0) {
+        for (int b = 0; b < nboxes; b++)
+            if (boxes[b].item == aitem) { pany = (boxes[b].y + adel) * zoom; break; }
+    }
+}
+
+/* ---------- 表示位置 ---------- */
+static float origin_x(void) {
+    float cw = W0 * zoom;
+    return cw < CANVAS_W ? (CANVAS_W - cw) / 2 : -panx;
+}
+
+static void clamp_pan(void) {
+    float cw = W0 * zoom, ch = (page_h + BAR_H + 4) * zoom;
+    float maxx = cw > CANVAS_W ? cw - CANVAS_W : 0;
+    float maxy = ch > CANVAS_H ? ch - CANVAS_H : 0;
+    if (panx > maxx) panx = maxx;
+    if (panx < 0) panx = 0;
+    if (pany > maxy) pany = maxy;
+    if (pany < 0) pany = 0;
+}
+
+static void set_zoom(float nz) {
+    if (nz < 0.3f) nz = 0.3f;
+    if (nz > 4.0f) nz = 4.0f;
+    float wcx = (CANVAS_W / 2 - origin_x()) / zoom;
+    float wcy = (pany + CANVAS_H / 2) / zoom;
+    zoom = nz;
+    panx = wcx * zoom - CANVAS_W / 2;
+    pany = wcy * zoom - CANVAS_H / 2;
+    clamp_pan();
+}
+
+static int line_at(float wy) {
+    int lo = 0, hi = nll - 1, ans = nll;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (lls[mid].y + lls[mid].h >= wy) { ans = mid; hi = mid - 1; } else lo = mid + 1;
+    }
+    return ans;
+}
+
+static int hit_box(float cx, float cy) {
+    float wx = (cx - origin_x()) / zoom, wy = (cy + pany) / zoom;
+    float m = 5.0f / zoom + 2.0f;
+    for (int l = line_at(wy - m); l < nll && lls[l].y <= wy + m; l++) {
+        for (int b = lls[l].first; b < lls[l].last; b++) {
+            const Box *bx = &boxes[b];
+            const Item *it = &doc.items[bx->item];
+            if (!(it->link >= 0 || bx->kind == BK_INPUT)) continue;
+            if (wx >= bx->x - m && wx <= bx->x + bx->w + m && wy >= bx->y - m && wy <= bx->y + bx->h + m) return b;
+        }
+    }
+    return -1;
+}
+
+static void focus_box(int b) {
+    const Box *bx = &boxes[b];
+    float cy = (bx->y + bx->h / 2) * zoom;
+    float top = bx->y * zoom, bot = (bx->y + bx->h) * zoom;
+    if (top - pany < 24 || bot - pany > CANVAS_H - BAR_H - 20) pany = cy - (CANVAS_H - BAR_H) / 2;
+    float cx = (bx->x + bx->w / 2) * zoom;
+    if (W0 * zoom > CANVAS_W) {
+        float l = bx->x * zoom - panx, r = (bx->x + bx->w) * zoom - panx;
+        if (l < 10 || r > CANVAS_W - 10) panx = cx - CANVAS_W / 2;
+    }
+    clamp_pan();
 }
 
 /* ---------- 通信 ---------- */
-static int fetch(const char *url0, Buf *out, char *ctype, size_t cts, char *finalurl, size_t fsz) {
+static char post_store[8192] __attribute__((aligned(4)));
+
+static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
+                 char *ctype, size_t cts, char *finalurl, size_t fsz) {
     char url[URL_MAX];
     snprintf(url, sizeof url, "%s", url0);
     ctype[0] = 0;
@@ -231,17 +420,21 @@ static int fetch(const char *url0, Buf *out, char *ctype, size_t cts, char *fina
 
     for (int hop = 0; hop < 8; hop++) {
         httpcContext ctx;
-        Result rc = httpcOpenContext(&ctx, HTTPC_METHOD_GET, url, 1);
+        Result rc = httpcOpenContext(&ctx, post ? HTTPC_METHOD_POST : HTTPC_METHOD_GET, url, 1);
         if (R_FAILED(rc)) {
             snprintf(status, sizeof status, "open failed: %08lX", (unsigned long)rc);
             free(chunk);
             return 0;
         }
-        httpcSetSSLOpt(&ctx, SSLCOPT_DisableVerify); /* 証明書検証なし */
+        httpcSetSSLOpt(&ctx, SSLCOPT_DisableVerify);
         httpcSetKeepAlive(&ctx, HTTPC_KEEPALIVE_ENABLED);
-        httpcAddRequestHeaderField(&ctx, "User-Agent", "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.2");
+        httpcAddRequestHeaderField(&ctx, "User-Agent", "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.3");
         httpcAddRequestHeaderField(&ctx, "Accept-Language", "ja,en;q=0.8");
         httpcAddRequestHeaderField(&ctx, "Connection", "Keep-Alive");
+        if (post) {
+            httpcAddRequestHeaderField(&ctx, "Content-Type", "application/x-www-form-urlencoded");
+            httpcAddPostDataRaw(&ctx, (const u32 *)post, (u32)strlen(post));
+        }
 
         rc = httpcBeginRequest(&ctx);
         if (R_FAILED(rc)) {
@@ -250,7 +443,6 @@ static int fetch(const char *url0, Buf *out, char *ctype, size_t cts, char *fina
             free(chunk);
             return 0;
         }
-
         u32 code = 0;
         httpcGetResponseStatusCode(&ctx, &code);
 
@@ -266,15 +458,15 @@ static int fetch(const char *url0, Buf *out, char *ctype, size_t cts, char *fina
             char nu[URL_MAX];
             resolve_url(url, loc, nu, sizeof nu);
             snprintf(url, sizeof url, "%s", nu);
+            if (code != 307 && code != 308) post = NULL;
             continue;
         }
-
         if (R_FAILED(httpcGetResponseHeader(&ctx, "Content-Type", ctype, (u32)cts))) ctype[0] = 0;
 
         do {
             u32 got = 0;
             rc = httpcDownloadData(&ctx, chunk, 0x4000, &got);
-            if (got && out->n + got <= MAX_BODY) buf_add(out, (const char *)chunk, got);
+            if (got && out->n + got <= limit) buf_add(out, (const char *)chunk, got);
         } while (rc == (Result)HTTPC_RESULTCODE_DOWNLOADPENDING);
 
         httpcCloseContext(&ctx);
@@ -287,28 +479,154 @@ static int fetch(const char *url0, Buf *out, char *ctype, size_t cts, char *fina
         snprintf(status, sizeof status, "HTTP %lu / %u bytes", (unsigned long)code, (unsigned)out->n);
         return 1;
     }
-
     free(chunk);
     snprintf(status, sizeof status, "リダイレクトが多すぎます");
     return 0;
 }
 
-/* ---------- ページ読み込み ---------- */
-static void set_page_text(const char *s) {
-    free(page.d);
-    page.d = NULL; page.n = page.cap = 0;
-    buf_add(&page, s, strlen(s));
-    links_free(&links);
-    page_title[0] = 0;
-    sel = -1;
-    layout();
-    scroll_y = 0;
-    view_dirty = 1;
-    ui_dirty = 1;
+/* ---------- 画像の読み込み ---------- */
+static void free_images(void) {
+    for (int i = 0; i < nist; i++)
+        if (ist[i].st == 1) C3D_TexDelete(&ist[i].tex);
+    free(ist);
+    ist = NULL; nist = 0; img_next = 0; tex_total = 0;
+}
+
+static unsigned pow2_ge(unsigned v) {
+    unsigned p = 8;
+    while (p < v) p <<= 1;
+    return p;
+}
+
+/* 面積平均で縮小(RGBA) */
+static unsigned char *downscale(const unsigned char *src, int w, int h, int nw, int nh) {
+    unsigned char *dst = malloc((size_t)nw * nh * 4);
+    if (!dst) return NULL;
+    for (int y = 0; y < nh; y++) {
+        int y0 = (int)((long long)y * h / nh), y1 = (int)((long long)(y + 1) * h / nh);
+        if (y1 <= y0) y1 = y0 + 1;
+        for (int x = 0; x < nw; x++) {
+            int x0 = (int)((long long)x * w / nw), x1 = (int)((long long)(x + 1) * w / nw);
+            if (x1 <= x0) x1 = x0 + 1;
+            unsigned r = 0, g = 0, b = 0, a = 0, n = 0;
+            for (int yy = y0; yy < y1 && yy < h; yy++)
+                for (int xx = x0; xx < x1 && xx < w; xx++) {
+                    const unsigned char *p = src + ((size_t)yy * w + xx) * 4;
+                    r += p[0]; g += p[1]; b += p[2]; a += p[3]; n++;
+                }
+            if (!n) n = 1;
+            unsigned char *o = dst + ((size_t)y * nw + x) * 4;
+            o[0] = (unsigned char)(r / n); o[1] = (unsigned char)(g / n);
+            o[2] = (unsigned char)(b / n); o[3] = (unsigned char)(a / n);
+        }
+    }
+    return dst;
+}
+
+static int has_ext(const char *url, const char *ext) {
+    const char *q = strpbrk(url, "?#");
+    size_t l = q ? (size_t)(q - url) : strlen(url);
+    size_t el = strlen(ext);
+    return l >= el && strncasecmp(url + l - el, ext, el) == 0;
+}
+
+/* RGBA画像を3DSのテクスチャ形式(8x8タイル+Z字配置、縦反転)に並べ替える */
+static void swizzle_rgba(const unsigned char *px, int nw, int nh, C3D_Tex *tex) {
+    unsigned tw = tex->width, th = tex->height;
+    u32 *dst = (u32 *)tex->data;
+    memset(dst, 0, (size_t)tw * th * 4);
+    for (int y = 0; y < nh; y++) {
+        unsigned r = th - 1 - (unsigned)y;
+        for (int x = 0; x < nw; x++) {
+            const unsigned char *p = px + ((size_t)y * nw + x) * 4;
+            unsigned xi = (unsigned)x;
+            unsigned m = (xi & 1) | ((r & 1) << 1) | ((xi & 2) << 1) | ((r & 2) << 2) |
+                         ((xi & 4) << 2) | ((r & 4) << 3);
+            dst[(((r >> 3) * (tw >> 3) + (xi >> 3)) << 6) + m] =
+                ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+        }
+    }
+}
+
+static void load_one_image(int i) {
+    ImgSt *s = &ist[i];
+    const Img *im = &doc.imgs[i];
+    s->st = 2;
+    if (has_ext(im->url, ".svg") || has_ext(im->url, ".webp") || has_ext(im->url, ".ico") ||
+        has_ext(im->url, ".avif")) return;
+    if (tex_total > MAX_TEX_TOTAL) return;
+
+    Buf raw = {0};
+    char ct[96], fin[URL_MAX];
+    char saved[sizeof status];
+    snprintf(saved, sizeof saved, "%s", status);
+    int ok = fetch(im->url, NULL, MAX_IMG_BYTES, &raw, ct, sizeof ct, fin, sizeof fin);
+    snprintf(status, sizeof status, "%s", saved);
+    if (!ok || !raw.d || raw.n < 16) { free(raw.d); return; }
+
+    int w = 0, h = 0, comp = 0;
+    if (!stbi_info_from_memory((const unsigned char *)raw.d, (int)raw.n, &w, &h, &comp) ||
+        w <= 0 || h <= 0 || (long long)w * h > MAX_IMG_PIXELS) { free(raw.d); return; }
+    unsigned char *px = stbi_load_from_memory((const unsigned char *)raw.d, (int)raw.n, &w, &h, &comp, 4);
+    free(raw.d);
+    if (!px) return;
+
+    int nw = w, nh = h;
+    unsigned char *use = px;
+    unsigned char *scaled = NULL;
+    if (nw > MAX_TEX_SIDE || nh > MAX_TEX_SIDE) {
+        float f = (float)MAX_TEX_SIDE / (float)(nw > nh ? nw : nh);
+        nw = (int)(w * f); nh = (int)(h * f);
+        if (nw < 1) nw = 1;
+        if (nh < 1) nh = 1;
+        scaled = downscale(px, w, h, nw, nh);
+        if (!scaled) { stbi_image_free(px); return; }
+        use = scaled;
+    }
+    unsigned tw = pow2_ge((unsigned)nw), th = pow2_ge((unsigned)nh);
+    if (!C3D_TexInit(&s->tex, (u16)tw, (u16)th, GPU_RGBA8)) {
+        free(scaled);
+        stbi_image_free(px);
+        return;
+    }
+    swizzle_rgba(use, nw, nh, &s->tex);
+    free(scaled);
+    stbi_image_free(px);
+
+    GSPGPU_FlushDataCache(s->tex.data, s->tex.size);
+    C3D_TexSetFilter(&s->tex, GPU_LINEAR, GPU_LINEAR);
+    C3D_TexSetWrap(&s->tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    s->sub.width = (u16)nw;
+    s->sub.height = (u16)nh;
+    s->sub.left = 0.0f;
+    s->sub.top = 1.0f;
+    s->sub.right = (float)nw / (float)tw;
+    s->sub.bottom = 1.0f - (float)nh / (float)th;
+    s->im.tex = &s->tex;
+    s->im.subtex = &s->sub;
+    s->ow = w; s->oh = h;
+    s->st = 1;
+    tex_total += (size_t)tw * th * 4;
 }
 
 static void draw_frame(void);
 
+static void pump_images(void) {
+    while (img_next < nist && ist[img_next].st != 0) img_next++;
+    if (img_next >= nist) return;
+    snprintf(status, sizeof status, "画像を読み込み中 %d/%d", img_next + 1, nist);
+    ui_dirty = 1;
+    draw_frame();
+    int i = img_next++;
+    load_one_image(i);
+    need_relayout = 1;
+    if (img_next >= nist) {
+        snprintf(status, sizeof status, "%s", doc.title[0] ? doc.title : cur_url);
+        ui_dirty = 1;
+    }
+}
+
+/* ---------- ページ読み込み ---------- */
 static int has_ci(const char *h, const char *n) {
     size_t l = strlen(n);
     for (; *h; h++)
@@ -316,14 +634,32 @@ static int has_ci(const char *h, const char *n) {
     return 0;
 }
 
-static int load_page(const char *url) {
+static void install_doc(Doc *nd, const char *url) {
+    free_images();
+    doc_free(&doc);
+    doc = *nd;
+    snprintf(cur_url, sizeof cur_url, "%s", url);
+    nist = doc.nimgs;
+    ist = calloc((size_t)(nist ? nist : 1), sizeof(ImgSt));
+    sel = -1;
+    layout();
+    ui_dirty = 1;
+}
+
+static void default_view(void) {
+    zoom = CANVAS_W / W0;
+    panx = 0; pany = 0;
+    clamp_pan();
+}
+
+static int load_page(const char *url, const char *post, int keep_view) {
     snprintf(status, sizeof status, "読み込み中...");
     ui_dirty = 1;
     draw_frame();
 
     Buf raw = {0};
     char ctype[128], fin[URL_MAX];
-    if (!fetch(url, &raw, ctype, sizeof ctype, fin, sizeof fin)) {
+    if (!fetch(url, post, MAX_BODY, &raw, ctype, sizeof ctype, fin, sizeof fin)) {
         free(raw.d);
         ui_dirty = 1;
         return 0;
@@ -331,37 +667,31 @@ static int load_page(const char *url) {
     const char *rd = raw.d ? raw.d : "";
 
     if (ctype[0] && !has_ci(ctype, "text") && !has_ci(ctype, "html") && !has_ci(ctype, "xml")) {
-        char msg[256];
-        snprintf(msg, sizeof msg, "表示できない形式です\n%s", ctype);
+        char msg[300];
+        snprintf(msg, sizeof msg, "<p>表示できない形式です</p><p>%s</p>", ctype);
         free(raw.d);
-        set_page_text(msg);
-        snprintf(cur_url, sizeof cur_url, "%s", fin);
+        Doc nd;
+        doc_init(&nd);
+        doc_parse(&nd, msg, fin);
+        install_doc(&nd, fin);
+        if (!keep_view) default_view();
         return 1;
     }
-
     Enc enc = charset_detect(ctype, rd, raw.n);
     size_t un = 0;
     char *utf = charset_to_utf8(rd, raw.n, enc, &un);
     free(raw.d);
     if (!utf) { snprintf(status, sizeof status, "メモリ不足"); ui_dirty = 1; return 0; }
 
-    Buf txt = {0};
-    LinkList nl = {0};
-    char title[128];
-    html_parse(utf, fin, &txt, &nl, title, sizeof title);
+    Doc nd;
+    doc_init(&nd);
+    doc_parse(&nd, utf, fin);
     free(utf);
-    if (!txt.n) buf_add(&txt, "(空のページ)", strlen("(空のページ)"));
-
-    free(page.d);
-    page = txt;
-    links_free(&links);
-    links = nl;
-    snprintf(page_title, sizeof page_title, "%s", title);
-    snprintf(cur_url, sizeof cur_url, "%s", fin);
-    sel = -1;
-    layout();
-    scroll_y = 0;
-    view_dirty = 1;
+    if (nd.nitems == 0) doc_parse(&nd, "<p>(空のページ)</p>", fin);
+    install_doc(&nd, fin);
+    if (!keep_view) default_view();
+    clamp_pan();
+    snprintf(status, sizeof status, "%s", doc.title[0] ? doc.title : fin);
     ui_dirty = 1;
     return 1;
 }
@@ -373,29 +703,36 @@ static void hist_push(const char *url) {
         hcount--;
     }
     snprintf(hist[hcount].url, URL_MAX, "%s", url);
-    hist[hcount].scroll = 0;
+    hist[hcount].panx = hist[hcount].pany = 0;
+    hist[hcount].zoom = CANVAS_W / W0;
     hpos = hcount;
     hcount++;
 }
 
-static int navigate(const char *url) {
-    int os = scroll_y;
-    if (!load_page(url)) return 0;
-    if (hpos >= 0) hist[hpos].scroll = os;
+static void save_view(void) {
+    if (hpos >= 0) { hist[hpos].panx = panx; hist[hpos].pany = pany; hist[hpos].zoom = zoom; }
+}
+
+static int navigate(const char *url, const char *post) {
+    save_view();
+    char u[URL_MAX];
+    snprintf(u, sizeof u, "%s", url);
+    char pb[sizeof post_store] __attribute__((aligned(4)));
+    if (post) snprintf(pb, sizeof pb, "%s", post);
+    if (!load_page(u, post ? pb : NULL, 0)) return 0;
     hist_push(cur_url);
     return 1;
 }
 
 static void go_hist(int target) {
     if (target < 0 || target >= hcount) return;
-    hist[hpos].scroll = scroll_y;
+    save_view();
     char u[URL_MAX];
     snprintf(u, sizeof u, "%s", hist[target].url);
-    if (load_page(u)) {
+    if (load_page(u, NULL, 0)) {
         hpos = target;
-        scroll_y = hist[hpos].scroll;
-        clamp_scroll();
-        view_dirty = 1;
+        zoom = hist[hpos].zoom; panx = hist[hpos].panx; pany = hist[hpos].pany;
+        clamp_pan();
     }
 }
 
@@ -403,19 +740,15 @@ static void reload_page(void) {
     if (!cur_url[0]) return;
     char u[URL_MAX];
     snprintf(u, sizeof u, "%s", cur_url);
-    int s = scroll_y;
-    if (load_page(u)) {
-        scroll_y = s;
-        clamp_scroll();
-        view_dirty = 1;
-    }
+    load_page(u, NULL, 1);
 }
 
-/* ---------- 入力(URL / 検索) ---------- */
-static int ask_text(char *out, size_t sz) {
+/* ---------- 入力 ---------- */
+static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
     SwkbdState s;
     swkbdInit(&s, SWKBD_TYPE_NORMAL, 2, (int)(sz / 4));
-    swkbdSetHintText(&s, "URL または 検索ワード");
+    swkbdSetHintText(&s, hint);
+    if (init && *init) swkbdSetInitialText(&s, init);
     out[0] = 0;
     return swkbdInputText(&s, out, sz) == SWKBD_BUTTON_CONFIRM;
 }
@@ -424,20 +757,17 @@ static void go_input(const char *in) {
     while (isspace((unsigned char)*in)) in++;
     if (!*in) return;
     char url[URL_MAX];
-    if (strstr(in, "://")) { navigate(in); return; }
-
+    if (strstr(in, "://")) { navigate(in, NULL); return; }
     int ascii = 1;
     for (const char *p = in; *p; p++)
         if ((unsigned char)*p >= 0x80) ascii = 0;
-
     if (ascii && !strchr(in, ' ') && strchr(in, '.')) {
         snprintf(url, sizeof url, "https://%s", in);
-        if (navigate(url)) return;
+        if (navigate(url, NULL)) return;
         snprintf(url, sizeof url, "http://%s", in);
-        navigate(url);
+        navigate(url, NULL);
         return;
     }
-    /* 検索 */
     char q[URL_MAX];
     size_t k = 0;
     for (const char *p = in; *p && k + 4 < sizeof q; p++) {
@@ -448,17 +778,191 @@ static void go_input(const char *in) {
     }
     q[k] = 0;
     snprintf(url, sizeof url, "https://html.duckduckgo.com/html/?q=%s", q);
-    navigate(url);
+    navigate(url, NULL);
 }
 
-/* ---------- 下画面UI ---------- */
-enum { B_BACK, B_FWD, B_RELOAD, B_URL, B_SMALL, B_BIG, B_TOP, B_OPEN, B_COUNT };
+static void prompt_url(void) {
+    char buf[512];
+    if (ask_text(buf, sizeof buf, "", "URL または 検索ワード")) go_input(buf);
+}
+
+static void submit_form(int form, int submit_input) {
+    if (form < 0 || form >= doc.nforms) return;
+    char url[URL_MAX], body[sizeof post_store];
+    int post = form_build(&doc, form, submit_input, cur_url, url, sizeof url, body, sizeof body);
+    navigate(url, post ? body : NULL);
+}
+
+static void invalidate_input(int idx) {
+    for (int b = 0; b < nboxes; b++)
+        if (boxes[b].kind == BK_INPUT && doc.items[boxes[b].item].a == idx) bpar[b] = 0;
+}
+
+static void activate_input(int idx) {
+    Input *in = &doc.inputs[idx];
+    if (in->type == 'T' || in->type == 'P') {
+        char buf[400];
+        if (!ask_text(buf, sizeof buf, in->value, in->name && in->name[0] ? in->name : "入力")) return;
+        free(in->value);
+        in->value = strdup(buf);
+        invalidate_input(idx);
+        int cnt = 0;
+        for (int i = 0; i < doc.ninputs; i++)
+            if (doc.inputs[i].form == in->form && (doc.inputs[i].type == 'T' || doc.inputs[i].type == 'P')) cnt++;
+        if (in->form >= 0 && cnt == 1) submit_form(in->form, -1);
+    } else if (in->type == 'S' || in->type == 'I') {
+        submit_form(in->form, idx);
+    }
+}
+
+static void open_link(int lk) {
+    if (lk < 0 || lk >= doc.nlinks) return;
+    char u[URL_MAX];
+    snprintf(u, sizeof u, "%s", doc.links[lk].url);
+    navigate(u, NULL);
+}
+
+static void tap_at(float cx, float cy) {
+    int b = hit_box(cx, cy);
+    if (b < 0) { sel = -1; ui_dirty = 1; return; }
+    const Box *bx = &boxes[b];
+    const Item *it = &doc.items[bx->item];
+    if (bx->kind == BK_INPUT) { activate_input(it->a); return; }
+    if (it->link >= 0) { sel = it->link; open_link(it->link); }
+}
+
+static void select_link(int dir) {
+    if (doc.nlinks == 0) return;
+    int n = sel;
+    if (n < 0) {
+        /* 画面内の最初のリンクから */
+        float wy = pany / zoom;
+        n = -1;
+        for (int i = 0; i < doc.nlinks; i++)
+            if (lfb[i] >= 0 && boxes[lfb[i]].y >= wy) { n = i; break; }
+        if (n < 0) n = dir > 0 ? 0 : doc.nlinks - 1;
+        if (lfb[n] >= 0) { sel = n; focus_box(lfb[n]); ui_dirty = 1; return; }
+    }
+    for (int k = 0; k < doc.nlinks; k++) {
+        n += dir;
+        if (n < 0 || n >= doc.nlinks) return;
+        if (lfb[n] >= 0) { sel = n; focus_box(lfb[n]); ui_dirty = 1; return; }
+    }
+}
+
+/* ---------- 描画 ---------- */
+static const char *box_string(int b, char *tmp, size_t tsz) {
+    const Box *bx = &boxes[b];
+    if (bx->kind == BK_TEXT) {
+        int len = bx->len;
+        if (len > (int)tsz - 1) {
+            len = (int)tsz - 1;
+            while (len > 0 && ((unsigned char)doc.text.d[bx->off + len] & 0xC0) == 0x80) len--;
+        }
+        memcpy(tmp, doc.text.d + bx->off, (size_t)len);
+        tmp[len] = 0;
+        return tmp;
+    }
+    /* 入力欄 */
+    const Input *in = &doc.inputs[doc.items[bx->item].a];
+    const char *v = in->value ? in->value : "";
+    float avail = bx->w - 10.0f, sz = S0;
+    size_t k = 0;
+    float w = 0;
+    int masked = in->type == 'P';
+    for (const char *p = v; *p && k + 5 < tsz;) {
+        int l;
+        unsigned cp = utf8_dec(p, &l);
+        if (masked) cp = '*';
+        float cw = cp_width(cp) * sz;
+        if (w + cw > avail) break;
+        w += cw;
+        if (masked) tmp[k++] = '*';
+        else { memcpy(tmp + k, p, (size_t)l); k += (size_t)l; }
+        p += l;
+    }
+    tmp[k] = 0;
+    return tmp;
+}
+
+static int ensure_text(int b) {
+    if (bpar[b]) return 1;
+    char tmp[1024];
+    const char *s = box_string(b, tmp, sizeof tmp);
+    if (!parse_line(&btx[b], pageBuf, s)) {
+        /* バッファが一杯: 全部作り直す */
+        C2D_TextBufClear(pageBuf);
+        memset(bpar, 0, (size_t)nboxes);
+        if (!parse_line(&btx[b], pageBuf, s)) return 0;
+    }
+    C2D_TextOptimize(&btx[b]);
+    bpar[b] = 1;
+    return 1;
+}
+
+static void draw_page(int bottom) {
+    float offx = bottom ? 40.0f : 0.0f, offy = bottom ? 240.0f : 0.0f;
+    float ox = origin_x();
+    float wy0 = (pany + offy) / zoom - 4, wy1 = (pany + offy + 240.0f) / zoom + 4;
+    for (int l = line_at(wy0); l < nll && lls[l].y <= wy1; l++) {
+        for (int b = lls[l].first; b < lls[l].last; b++) {
+            const Box *bx = &boxes[b];
+            const Item *it = &doc.items[bx->item];
+            float sx = bx->x * zoom + ox - offx, sy = bx->y * zoom - pany - offy;
+            float sw = bx->w * zoom, sh = bx->h * zoom;
+            float vw = bottom ? 320.0f : 400.0f;
+            if (sx > vw || sx + sw < 0 || sy > 240 || sy + sh < 0) continue;
+
+            if (bx->kind == BK_IMG) {
+                ImgSt *s = &ist[it->a];
+                if (s->st == 1)
+                    C2D_DrawImageAt(s->im, sx, sy, 0.0f, NULL, sw / s->sub.width, sh / s->sub.height);
+                else
+                    C2D_DrawRectSolid(sx, sy, 0.0f, sw, sh, COL_PH);
+                if (it->link >= 0 && it->link == sel) {
+                    C2D_DrawRectSolid(sx, sy, 0.0f, sw, 2, COL_LINK);
+                    C2D_DrawRectSolid(sx, sy + sh - 2, 0.0f, sw, 2, COL_LINK);
+                    C2D_DrawRectSolid(sx, sy, 0.0f, 2, sh, COL_LINK);
+                    C2D_DrawRectSolid(sx + sw - 2, sy, 0.0f, 2, sh, COL_LINK);
+                }
+            } else if (bx->kind == BK_INPUT) {
+                const Input *in = &doc.inputs[it->a];
+                int isbtn = !(in->type == 'T' || in->type == 'P');
+                C2D_DrawRectSolid(sx, sy, 0.0f, sw, sh, COL_BORD);
+                C2D_DrawRectSolid(sx + 1, sy + 1, 0.0f, sw - 2, sh - 2, isbtn ? COL_BTNBG : COL_FIELD);
+                if (ensure_text(b)) {
+                    float tw = 0, th = 0;
+                    C2D_TextGetDimensions(&btx[b], S0 * zoom, S0 * zoom, &tw, &th);
+                    float tx = isbtn ? sx + (sw - tw) / 2 : sx + 5 * zoom;
+                    C2D_DrawText(&btx[b], C2D_WithColor, tx, sy + (sh - th) / 2, 0.0f, S0 * zoom, S0 * zoom, COL_TEXT);
+                }
+            } else {
+                if (!ensure_text(b)) continue;
+                float scl = S0 * it->size * zoom;
+                int islink = it->link >= 0;
+                if (islink && it->link == sel) C2D_DrawRectSolid(sx, sy, 0.0f, sw, sh + 2 * zoom, COL_SELBG);
+                C2D_DrawText(&btx[b], C2D_WithColor, sx, sy, 0.0f, scl, scl, islink ? COL_LINK : COL_TEXT);
+                if (islink) C2D_DrawRectSolid(sx, sy + sh + zoom, 0.0f, sw, 1.0f, COL_LINK);
+            }
+        }
+    }
+    if (!bottom) {
+        float total = (page_h + BAR_H + 4) * zoom;
+        if (total > CANVAS_H) {
+            float th = 240.0f * CANVAS_H / total;
+            if (th < 10) th = 10;
+            float ty = 240.0f * pany / total;
+            C2D_DrawRectSolid(397.0f, ty, 0.0f, 3.0f, th, COL_BAR);
+        }
+    }
+}
+
+/* ---------- 操作バー ---------- */
+enum { B_BACK, B_FWD, B_RELOAD, B_URL, B_ZOUT, B_ZIN, B_COUNT };
 typedef struct { float x, y, w, h; C2D_Text t; float tw, th; } Btn;
 static Btn btns[B_COUNT];
-static const char *blabels[B_COUNT] = {"戻る", "進む", "更新", "URL", "小", "大", "先頭", "開く"};
-static C2D_Text tHelp1, tHelp2;
-static C2D_Text tUrl, tTitle, tStat, tLink;
-static int hasLink;
+static const char *blabels[B_COUNT] = {"戻る", "進む", "更新", "URL", "－", "＋"};
+static C2D_Text tBar;
 static int pressed = -1;
 
 static void shorten(char *dst, size_t dsz, const char *src, int maxchars) {
@@ -477,140 +981,64 @@ static void shorten(char *dst, size_t dsz, const char *src, int maxchars) {
     dst[k] = 0;
 }
 
-static void rebuild_ui(void) {
-    char b[320];
-    C2D_TextBufClear(dynBuf);
-    shorten(b, sizeof b, cur_url, 42);
-    parse_line(&tUrl, dynBuf, b); C2D_TextOptimize(&tUrl);
-    shorten(b, sizeof b, page_title, 22);
-    parse_line(&tTitle, dynBuf, b); C2D_TextOptimize(&tTitle);
-    shorten(b, sizeof b, status, 36);
-    parse_line(&tStat, dynBuf, b); C2D_TextOptimize(&tStat);
-    hasLink = 0;
-    if (sel >= 0 && sel < links.n) {
-        char u[300];
-        shorten(u, sizeof u, links.v[sel].url, 40);
+static void rebuild_bar(void) {
+    char b[400], u[300];
+    C2D_TextBufClear(barBuf);
+    if (sel >= 0 && sel < doc.nlinks) {
+        shorten(u, sizeof u, doc.links[sel].url, 56);
         snprintf(b, sizeof b, "> %s", u);
-        parse_line(&tLink, dynBuf, b); C2D_TextOptimize(&tLink);
-        hasLink = 1;
+    } else {
+        shorten(b, sizeof b, status, 56);
     }
+    parse_line(&tBar, barBuf, b);
+    C2D_TextOptimize(&tBar);
     ui_dirty = 0;
 }
 
 static void init_ui(void) {
     for (int i = 0; i < B_COUNT; i++) {
-        int row = i / 4, col = i % 4;
-        btns[i].x = 6.0f + 78.0f * col;
-        btns[i].y = 6.0f + 46.0f * row;
-        btns[i].w = 74.0f;
-        btns[i].h = 40.0f;
+        btns[i].x = 4.0f + 52.0f * i;
+        btns[i].y = 240.0f - 28.0f;
+        btns[i].w = 48.0f;
+        btns[i].h = 24.0f;
         parse_line(&btns[i].t, uiBuf, blabels[i]);
         C2D_TextOptimize(&btns[i].t);
-        C2D_TextGetDimensions(&btns[i].t, 0.6f, 0.6f, &btns[i].tw, &btns[i].th);
+        C2D_TextGetDimensions(&btns[i].t, 0.5f, 0.5f, &btns[i].tw, &btns[i].th);
     }
-    parse_line(&tHelp1, uiBuf, "十字キー:移動  左右:リンク選択  A:開く");
-    C2D_TextOptimize(&tHelp1);
-    parse_line(&tHelp2, uiBuf, "B:戻る  X:URL  Y:更新  L/R:ページ  START:終了");
-    C2D_TextOptimize(&tHelp2);
 }
 
 static int hit_button(int px, int py) {
+    if (!show_bar) return -1;
     for (int i = 0; i < B_COUNT; i++)
         if (px >= btns[i].x && px < btns[i].x + btns[i].w && py >= btns[i].y && py < btns[i].y + btns[i].h)
             return i;
     return -1;
 }
 
-static void draw_top(void) {
-    C2D_TargetClear(topT, COL_BG);
-    C2D_SceneBegin(topT);
-    for (int i = 0; i < nruns; i++) {
-        Run *r = &runs[i];
-        float y = 1.0f + r->row * lineH;
-        if (r->link < 0) {
-            C2D_DrawText(&r->t, C2D_WithColor, r->x, y, 0.0f, fscale, fscale, COL_TEXT);
-        } else if (r->link == sel) {
-            C2D_DrawRectSolid(r->x, y, 0.0f, r->w, lineH, COL_SELBG);
-            C2D_DrawText(&r->t, C2D_WithColor, r->x, y, 0.0f, fscale, fscale, COL_SELTX);
-        } else {
-            C2D_DrawText(&r->t, C2D_WithColor, r->x, y, 0.0f, fscale, fscale, COL_LINK);
-            C2D_DrawRectSolid(r->x, y + lineH - 2.0f, 0.0f, r->w, 1.0f, COL_LINK);
-        }
-    }
-    if (nlines > visRows) {
-        float th = 240.0f * visRows / nlines;
-        if (th < 8.0f) th = 8.0f;
-        float ty = (240.0f - th) * scroll_y / (nlines - visRows);
-        C2D_DrawRectSolid(397.0f, ty, 0.0f, 3.0f, th, COL_BAR);
-    }
-}
-
-static void draw_bottom(void) {
-    C2D_TargetClear(botT, COL_UIBG);
-    C2D_SceneBegin(botT);
+static void draw_bar(void) {
+    if (!show_bar) return;
+    C2D_DrawRectSolid(0, 240.0f - BAR_H, 0.0f, 320.0f, BAR_H, C2D_Color32(235, 238, 245, 255));
+    C2D_DrawRectSolid(0, 240.0f - BAR_H, 0.0f, 320.0f, 1.0f, COL_BORD);
+    C2D_DrawText(&tBar, C2D_WithColor, 4.0f, 240.0f - BAR_H + 1.0f, 0.0f, 0.38f, 0.38f, COL_TEXT);
     for (int i = 0; i < B_COUNT; i++) {
         Btn *b = &btns[i];
-        C2D_DrawRectSolid(b->x, b->y, 0.0f, b->w, b->h, i == pressed ? COL_BTNP : COL_BTN);
+        C2D_DrawRectSolid(b->x, b->y, 0.0f, b->w, b->h, i == pressed ? COL_TBP : COL_TB);
         C2D_DrawText(&b->t, C2D_WithColor, b->x + (b->w - b->tw) / 2, b->y + (b->h - b->th) / 2,
-                     0.0f, 0.6f, 0.6f, COL_BTNTX);
+                     0.0f, 0.5f, 0.5f, COL_TBTX);
     }
-    C2D_DrawText(&tUrl, C2D_WithColor, 6.0f, 104.0f, 0.0f, 0.45f, 0.45f, COL_TEXT);
-    C2D_DrawText(&tTitle, C2D_WithColor, 6.0f, 124.0f, 0.0f, 0.5f, 0.5f, COL_TEXT);
-    C2D_DrawText(&tStat, C2D_WithColor, 6.0f, 146.0f, 0.0f, 0.45f, 0.45f, COL_TEXT);
-    if (hasLink) C2D_DrawText(&tLink, C2D_WithColor, 6.0f, 166.0f, 0.0f, 0.45f, 0.45f, COL_LINK);
-    C2D_DrawText(&tHelp1, C2D_WithColor, 6.0f, 200.0f, 0.0f, 0.4f, 0.4f, COL_TEXT);
-    C2D_DrawText(&tHelp2, C2D_WithColor, 6.0f, 216.0f, 0.0f, 0.4f, 0.4f, COL_TEXT);
 }
 
 static void draw_frame(void) {
-    if (view_dirty) rebuild_view();
-    if (ui_dirty) rebuild_ui();
+    if (ui_dirty) rebuild_bar();
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-    draw_top();
-    draw_bottom();
+    C2D_TargetClear(topT, COL_BG);
+    C2D_SceneBegin(topT);
+    draw_page(0);
+    C2D_TargetClear(botT, COL_BG);
+    C2D_SceneBegin(botT);
+    draw_page(1);
+    draw_bar();
     C3D_FrameEnd(0);
-}
-
-/* ---------- 操作 ---------- */
-static void ensure_visible(int lk) {
-    if (lk < 0 || lk >= links.n || nlines == 0) return;
-    int ln = line_of(links.v[lk].s);
-    if (ln < scroll_y || ln >= scroll_y + visRows) scroll_y = ln - visRows / 2;
-    clamp_scroll();
-}
-
-static void select_next(void) {
-    if (links.n == 0) return;
-    if (sel < 0) {
-        for (int i = 0; i < links.n; i++)
-            if (line_of(links.v[i].s) >= scroll_y) { sel = i; break; }
-        if (sel < 0) sel = links.n - 1;
-    } else if (sel < links.n - 1) sel++;
-    ensure_visible(sel);
-    view_dirty = 1; ui_dirty = 1;
-}
-
-static void select_prev(void) {
-    if (links.n == 0) return;
-    if (sel < 0) {
-        for (int i = links.n - 1; i >= 0; i--)
-            if (line_of(links.v[i].s) < scroll_y + visRows) { sel = i; break; }
-        if (sel < 0) sel = 0;
-    } else if (sel > 0) sel--;
-    ensure_visible(sel);
-    view_dirty = 1; ui_dirty = 1;
-}
-
-static void open_selected(void) {
-    if (sel < 0 || sel >= links.n) return;
-    char u[URL_MAX];
-    snprintf(u, sizeof u, "%s", links.v[sel].url);
-    navigate(u);
-}
-
-static void prompt_url(void) {
-    char buf[512];
-    if (ask_text(buf, sizeof buf)) go_input(buf);
 }
 
 static void do_action(int id) {
@@ -619,41 +1047,27 @@ static void do_action(int id) {
     case B_FWD:    if (hpos >= 0 && hpos + 1 < hcount) go_hist(hpos + 1); break;
     case B_RELOAD: reload_page(); break;
     case B_URL:    prompt_url(); break;
-    case B_SMALL:
-        if (fscale > 0.31f) { fscale -= 0.05f; update_metrics(); relayout(); }
-        break;
-    case B_BIG:
-        if (fscale < 0.99f) { fscale += 0.05f; update_metrics(); relayout(); }
-        break;
-    case B_TOP:    scroll_y = 0; view_dirty = 1; break;
-    case B_OPEN:   open_selected(); break;
+    case B_ZOUT:   set_zoom(zoom * 0.8f); break;
+    case B_ZIN:    set_zoom(zoom * 1.25f); break;
     }
 }
 
-static int rep(int held, int *cnt) {
-    if (held) {
-        (*cnt)++;
-        return *cnt == 1 || (*cnt > 18 && (*cnt % 4) == 0);
-    }
-    *cnt = 0;
-    return 0;
-}
-
+/* ---------- メイン ---------- */
 int main(void) {
     gfxInitDefault();
     cfguInit();
     C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
-    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    C2D_Init(10000);
     C2D_Prepare();
     topT = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
     botT = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
 
-    int http_ok = !R_FAILED(httpcInit(0x100000));
+    int http_ok = !R_FAILED(httpcInit(0x200000));
     font = C2D_FontLoadSystem(CFG_REGION_JPN);
 
-    runBuf = C2D_TextBufNew(8192);
-    uiBuf = C2D_TextBufNew(512);
-    dynBuf = C2D_TextBufNew(1024);
+    pageBuf = C2D_TextBufNew(40000);
+    uiBuf = C2D_TextBufNew(256);
+    barBuf = C2D_TextBufNew(512);
     measBuf = C2D_TextBufNew(64);
     for (int i = 0; i < 0x10000; i++) cpw[i] = -1.0f;
 
@@ -664,42 +1078,56 @@ int main(void) {
         if (parse_line(&t, measBuf, "あ")) C2D_TextGetDimensions(&t, 1.0f, 1.0f, &w, &h);
         if (h > 1.0f) baseH = h;
     }
-    update_metrics();
+    S0 = 16.0f / baseH;
     init_ui();
 
-    set_page_text(
-        "3DS Browser v0.2\n\n"
-        "下画面の「URL」かXボタンでアドレスを入力します。\n"
-        "キーワードを入れると検索します。\n\n"
-        "上下: スクロール\n"
-        "左右: リンクを選択 / Aボタンで開く\n"
-        "Bボタン: 戻る / Yボタン: 更新\n"
-        "L・R: ページ送り\n"
-        "下画面のドラッグでもスクロールできます。\n"
-        "START: 終了");
+    doc_init(&doc);
+    {
+        Doc nd;
+        doc_init(&nd);
+        doc_parse(&nd,
+            "<h2>3DS Browser v0.3</h2>"
+            "<p>下画面の「URL」かXボタンでアドレスを入力します。キーワードを入れると検索します。</p>"
+            "<p>スティック / 十字キー: ページを動かす<br>L / R: 縮小 / 拡大<br>"
+            "下画面をドラッグ: ページを動かす<br>下画面をタップ: リンク・入力欄・ボタン<br>"
+            "ZL / ZR: リンクを選択、Aで開く<br>B: 戻る　Y: 更新　SELECT: 操作バーの表示切替<br>START: 終了</p>",
+            "http://localhost/");
+        install_doc(&nd, "");
+    }
     if (!http_ok) snprintf(status, sizeof status, "httpcInit に失敗しました");
+    clamp_pan();
 
-    int cu = 0, cd = 0, cl = 0, cr = 0;
     int touching = 0, tbtn = -1, lastX = 0, lastY = 0;
-    float acc = 0;
+    float moved = 0;
 
     while (aptMainLoop()) {
         hidScanInput();
         u32 kd = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
         if (kd & KEY_START) break;
 
-        int old = scroll_y;
-        if (rep((kh & KEY_UP) != 0, &cu)) scroll_y--;
-        if (rep((kh & KEY_DOWN) != 0, &cd)) scroll_y++;
-        if (kd & KEY_R) scroll_y += visRows - 1;
-        if (kd & KEY_L) scroll_y -= visRows - 1;
-        if (rep((kh & KEY_RIGHT) != 0, &cr)) select_next();
-        if (rep((kh & KEY_LEFT) != 0, &cl)) select_prev();
+        /* 移動: スティック(アナログ)と十字キー */
+        circlePosition cp;
+        hidCircleRead(&cp);
+        float ax = fabsf((float)cp.dx) > 20 ? cp.dx / 156.0f : 0;
+        float ay = fabsf((float)cp.dy) > 20 ? cp.dy / 156.0f : 0;
+        panx += ax * 9.0f;
+        pany -= ay * 9.0f;
+        if (kh & KEY_DLEFT) panx -= 6;
+        if (kh & KEY_DRIGHT) panx += 6;
+        if (kh & KEY_DUP) pany -= 6;
+        if (kh & KEY_DDOWN) pany += 6;
 
-        if (kd & KEY_A) open_selected();
+        /* ズーム */
+        if (kh & KEY_L) set_zoom(zoom * 0.97f);
+        if (kh & KEY_R) set_zoom(zoom * 1.03f);
+
+        if (kd & KEY_ZR) select_link(+1);
+        if (kd & KEY_ZL) select_link(-1);
+        if (kd & KEY_A) open_link(sel);
         if ((kd & KEY_B) && hpos > 0) go_hist(hpos - 1);
         if (kd & KEY_X) prompt_url();
         if (kd & KEY_Y) reload_page();
+        if (kd & KEY_SELECT) show_bar = !show_bar;
 
         /* タッチ */
         if (kd & KEY_TOUCH) {
@@ -707,44 +1135,44 @@ int main(void) {
             hidTouchRead(&tp);
             touching = 1;
             lastX = tp.px; lastY = tp.py;
+            moved = 0;
             tbtn = hit_button(tp.px, tp.py);
             pressed = tbtn;
-            acc = 0;
         }
         if ((kh & KEY_TOUCH) && touching) {
             touchPosition tp;
             hidTouchRead(&tp);
-            if (tbtn < 0 && tp.py >= 96) {
-                acc += (float)(tp.py - lastY);
-                while (acc >= lineH) { scroll_y--; acc -= lineH; }
-                while (acc <= -lineH) { scroll_y++; acc += lineH; }
+            if (tbtn < 0) {
+                float dx = (float)(tp.px - lastX), dy = (float)(tp.py - lastY);
+                moved += fabsf(dx) + fabsf(dy);
+                if (moved > 8.0f) { panx -= dx; pany -= dy; }
+            } else {
+                pressed = hit_button(tp.px, tp.py) == tbtn ? tbtn : -1;
             }
             lastX = tp.px; lastY = tp.py;
-            if (tbtn >= 0 && hit_button(lastX, lastY) != tbtn) pressed = -1;
-            else pressed = tbtn;
         }
         if ((ku & KEY_TOUCH) && touching) {
             touching = 0;
             int hb = hit_button(lastX, lastY);
             pressed = -1;
-            if (tbtn >= 0 && hb == tbtn) do_action(tbtn);
+            if (tbtn >= 0) { if (hb == tbtn) do_action(tbtn); }
+            else if (moved <= 8.0f) tap_at((float)lastX + 40.0f, (float)lastY + 240.0f);
             tbtn = -1;
         }
 
-        clamp_scroll();
-        if (scroll_y != old) view_dirty = 1;
-
+        if (need_relayout) { need_relayout = 0; relayout_keep(); }
+        clamp_pan();
         draw_frame();
+        pump_images();
     }
 
-    C2D_TextBufDelete(runBuf);
+    free_images();
+    doc_free(&doc);
+    C2D_TextBufDelete(pageBuf);
     C2D_TextBufDelete(uiBuf);
-    C2D_TextBufDelete(dynBuf);
+    C2D_TextBufDelete(barBuf);
     C2D_TextBufDelete(measBuf);
     if (font) C2D_FontFree(font);
-    free(page.d);
-    free(lines);
-    links_free(&links);
     httpcExit();
     C2D_Fini();
     C3D_Fini();
