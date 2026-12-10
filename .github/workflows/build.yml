@@ -12,6 +12,10 @@ jobs:
       image: devkitpro/devkitarm:latest
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch libwebp
+        run: |
+          curl -sL https://github.com/webmproject/libwebp/archive/refs/tags/v1.4.0.tar.gz | tar xz
+          mv libwebp-1.4.0 libwebp
       - name: Build
         run: make
       - name: Upload artifact
