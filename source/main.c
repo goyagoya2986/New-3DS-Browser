@@ -6,6 +6,8 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#include <malloc.h>
+#include <curl/curl.h>
 #define STBI_NO_STDIO
 #include "stb_image.h"
 #include "html.h"
@@ -23,6 +25,9 @@
 #define URL_MAX 1024
 #define HIST_MAX 32
 
+#define SOC_ALIGN      0x1000
+#define SOC_BUFFERSIZE 0x100000
+
 #define COL_BG    C2D_Color32(255, 255, 255, 255)
 #define COL_TEXT  C2D_Color32(20, 20, 20, 255)
 #define COL_LINK  C2D_Color32(0, 70, 200, 255)
@@ -37,6 +42,7 @@
 #define COL_TBTX  C2D_Color32(255, 255, 255, 255)
 
 /* ---------- グローバル ---------- */
+static u32 *soc_buffer = NULL;
 static C2D_Font font;
 static C2D_TextBuf pageBuf, uiBuf, barBuf, measBuf;
 static C3D_RenderTarget *topT, *botT;
@@ -429,78 +435,95 @@ static const char *ua_for(const char *url) {
     return "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.4";
 }
 
+typedef struct {
+    Buf *out;
+    size_t limit;
+} CurlWriteCtx;
+
+typedef struct {
+    char *ctype;
+    size_t cts;
+} CurlHdrCtx;
+
+static size_t on_curl_body(void *ptr, size_t size, size_t nmemb, void *userdata) {
+    size_t n = size * nmemb;
+    CurlWriteCtx *ctx = (CurlWriteCtx *)userdata;
+    if (ctx->out->n + n > ctx->limit) {
+        size_t take = ctx->limit > ctx->out->n ? ctx->limit - ctx->out->n : 0;
+        if (take > 0) buf_add(ctx->out, (const char *)ptr, take);
+        return 0; /* 上限到達で転送停止 */
+    }
+    buf_add(ctx->out, (const char *)ptr, n);
+    return n;
+}
+
+static size_t on_curl_header(char *buffer, size_t size, size_t nitems, void *userdata) {
+    size_t total = size * nitems;
+    CurlHdrCtx *ctx = (CurlHdrCtx *)userdata;
+    if (total > 13 && strncasecmp(buffer, "Content-Type:", 13) == 0) {
+        const char *v = buffer + 13;
+        size_t rem = total - 13;
+        while (rem > 0 && (*v == ' ' || *v == '\t')) { v++; rem--; }
+        while (rem > 0 && (v[rem - 1] == '\r' || v[rem - 1] == '\n' || v[rem - 1] == ' ')) rem--;
+        if (rem >= ctx->cts) rem = ctx->cts - 1;
+        memcpy(ctx->ctype, v, rem);
+        ctx->ctype[rem] = 0;
+    }
+    return total;
+}
+
 static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
                  char *ctype, size_t cts, char *finalurl, size_t fsz) {
-    char url[URL_MAX];
-    snprintf(url, sizeof url, "%s", url0);
     ctype[0] = 0;
-    u8 *chunk = malloc(0x4000);
-    if (!chunk) { snprintf(status, sizeof status, "メモリ不足"); return 0; }
-
-    for (int hop = 0; hop < 8; hop++) {
-        httpcContext ctx;
-        Result rc = httpcOpenContext(&ctx, post ? HTTPC_METHOD_POST : HTTPC_METHOD_GET, url, 1);
-        if (R_FAILED(rc)) {
-            snprintf(status, sizeof status, "open failed: %08lX", (unsigned long)rc);
-            free(chunk);
-            return 0;
-        }
-        httpcSetSSLOpt(&ctx, SSLCOPT_DisableVerify);
-        httpcSetKeepAlive(&ctx, HTTPC_KEEPALIVE_ENABLED);
-        httpcAddRequestHeaderField(&ctx, "User-Agent", ua_for(url));
-        httpcAddRequestHeaderField(&ctx, "Accept-Language", "ja,en;q=0.8");
-        httpcAddRequestHeaderField(&ctx, "Connection", "Keep-Alive");
-        if (post) {
-            httpcAddRequestHeaderField(&ctx, "Content-Type", "application/x-www-form-urlencoded");
-            httpcAddPostDataRaw(&ctx, (const u32 *)post, (u32)strlen(post));
-        }
-
-        rc = httpcBeginRequest(&ctx);
-        if (R_FAILED(rc)) {
-            snprintf(status, sizeof status, "request failed: %08lX", (unsigned long)rc);
-            httpcCloseContext(&ctx);
-            free(chunk);
-            return 0;
-        }
-        u32 code = 0;
-        httpcGetResponseStatusCode(&ctx, &code);
-
-        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-            char loc[URL_MAX];
-            rc = httpcGetResponseHeader(&ctx, "Location", loc, sizeof loc);
-            httpcCloseContext(&ctx);
-            if (R_FAILED(rc)) {
-                snprintf(status, sizeof status, "リダイレクト先が不明");
-                free(chunk);
-                return 0;
-            }
-            char nu[URL_MAX];
-            resolve_url(url, loc, nu, sizeof nu);
-            snprintf(url, sizeof url, "%s", nu);
-            if (code != 307 && code != 308) post = NULL;
-            continue;
-        }
-        if (R_FAILED(httpcGetResponseHeader(&ctx, "Content-Type", ctype, (u32)cts))) ctype[0] = 0;
-
-        do {
-            u32 got = 0;
-            rc = httpcDownloadData(&ctx, chunk, 0x4000, &got);
-            if (got && out->n + got <= limit) buf_add(out, (const char *)chunk, got);
-        } while (rc == (Result)HTTPC_RESULTCODE_DOWNLOADPENDING);
-
-        httpcCloseContext(&ctx);
-        free(chunk);
-        if (R_FAILED(rc)) {
-            snprintf(status, sizeof status, "download failed: %08lX", (unsigned long)rc);
-            return 0;
-        }
-        snprintf(finalurl, fsz, "%s", url);
-        snprintf(status, sizeof status, "HTTP %lu / %u bytes", (unsigned long)code, (unsigned)out->n);
-        return 1;
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        snprintf(status, sizeof status, "curl初期化失敗");
+        return 0;
     }
-    free(chunk);
-    snprintf(status, sizeof status, "リダイレクトが多すぎます");
-    return 0;
+
+    CurlWriteCtx wctx = { out, limit };
+    CurlHdrCtx hctx = { ctype, cts };
+    struct curl_slist *hdrs = NULL;
+    hdrs = curl_slist_append(hdrs, "Accept-Language: ja,en;q=0.8");
+
+    curl_easy_setopt(curl, CURLOPT_URL, url0);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, ua_for(url0));
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 8L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, on_curl_body);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &wctx);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, on_curl_header);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hctx);
+
+    if (post) {
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, post);
+    }
+
+    CURLcode res = curl_easy_perform(curl);
+    long code = 0;
+    char *eff = NULL;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff);
+    snprintf(finalurl, fsz, "%s", eff ? eff : url0);
+
+    curl_slist_free_all(hdrs);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK && !(res == CURLE_WRITE_ERROR && out->n >= limit)) {
+        snprintf(status, sizeof status, "curl failed (%d): %s", (int)res, curl_easy_strerror(res));
+        return 0;
+    }
+
+    snprintf(status, sizeof status, "HTTP %ld / %u bytes", code, (unsigned)out->n);
+    return 1;
 }
 
 /* ---------- 画像の読み込み ---------- */
@@ -1105,7 +1128,10 @@ int main(void) {
     topT = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
     botT = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
 
-    int http_ok = !R_FAILED(httpcInit(0x200000));
+    soc_buffer = (u32 *)memalign(SOC_ALIGN, SOC_BUFFERSIZE);
+    int http_ok = soc_buffer && R_SUCCEEDED(socInit(soc_buffer, SOC_BUFFERSIZE));
+    if (http_ok) curl_global_init(CURL_GLOBAL_DEFAULT);
+
     font = C2D_FontLoadSystem(CFG_REGION_JPN);
 
     pageBuf = C2D_TextBufNew(40000);
@@ -1133,11 +1159,11 @@ int main(void) {
             "<p>下画面の「URL」かXボタンでアドレスを入力します。キーワードを入れると検索します。</p>"
             "<p>スティック / 十字キー: ページを動かす<br>L / R: 縮小 / 拡大<br>"
             "下画面をドラッグ: ページを動かす<br>下画面をタップ: リンク・入力欄・ボタン<br>"
-            "ZL / ZR: リンクを選択、Aで開く<br>B: 戻る　Y: 更新　SELECT: 操作バーの表示切替<br>下の「検索G/D」: 検索エンジン切替(Google / DuckDuckGo)<br>START: 終了</p>",
+            "ZL / ZR: リンクを選択、Aで開く<br>B: 戻る Y: 更新 SELECT: 操作バーの表示切替<br>下の「検索G/D」: 検索エンジン切替(Google / DuckDuckGo)<br>START: 終了</p>",
             "http://localhost/");
         install_doc(&nd, "");
     }
-    if (!http_ok) snprintf(status, sizeof status, "httpcInit に失敗しました");
+    if (!http_ok) snprintf(status, sizeof status, "socInit に失敗しました");
     clamp_pan();
 
     int touching = 0, tbtn = -1, lastX = 0, lastY = 0;
@@ -1216,7 +1242,11 @@ int main(void) {
     C2D_TextBufDelete(barBuf);
     C2D_TextBufDelete(measBuf);
     if (font) C2D_FontFree(font);
-    httpcExit();
+    if (http_ok) {
+        curl_global_cleanup();
+        socExit();
+    }
+    free(soc_buffer);
     C2D_Fini();
     C3D_Fini();
     cfguExit();
