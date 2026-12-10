@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install dependencies
         run: |
-          echo 'Server = https://downloads.devkitpro.org/packages' > /opt/devkitpro/pacman/etc/pacman.d/devkitpro-mirrorlist
+          sed -i 's|pkg.devkitpro.org|downloads.devkitpro.org|g' /opt/devkitpro/pacman/etc/pacman.conf /opt/devkitpro/pacman/etc/pacman.d/*
           dkp-pacman -Syu --noconfirm 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib 3ds-libwebp
       - name: Build
         run: make
