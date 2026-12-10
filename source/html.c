@@ -492,8 +492,25 @@ void doc_parse(Doc *d, const char *h, const char *base) {
                 char src[HTML_URL_MAX], alt[256];
                 int w = attr_int(t, e, "width"), hh = attr_int(t, e, "height");
                 int has_alt = get_attr(t, e, "alt", alt, sizeof alt) && alt[0];
-                if (!get_attr(t, e, "src", src, sizeof src) || !src[0] || !strncmp(src, "data:", 5) ||
-                    w == 1 || hh == 1) {
+                int got_src = get_attr(t, e, "src", src, sizeof src) && src[0] && strncmp(src, "data:", 5) != 0;
+                if (!got_src) {
+                    /* 遅延読み込み用の属性、次に srcset の先頭を探す */
+                    static const char *alts[] = {"data-src", "data-original", "data-lazy-src", "data-lazy", "data-url"};
+                    for (size_t ai = 0; ai < sizeof alts / sizeof alts[0] && !got_src; ai++)
+                        if (get_attr(t, e, alts[ai], src, sizeof src) && src[0] && strncmp(src, "data:", 5) != 0)
+                            got_src = 1;
+                    char ss[HTML_URL_MAX];
+                    if (!got_src && (get_attr(t, e, "srcset", ss, sizeof ss) ||
+                                     get_attr(t, e, "data-srcset", ss, sizeof ss)) && ss[0]) {
+                        const char *q = ss;
+                        while (isspace((unsigned char)*q)) q++;
+                        size_t k = 0;
+                        while (*q && !isspace((unsigned char)*q) && *q != ',' && k + 1 < sizeof src) src[k++] = *q++;
+                        src[k] = 0;
+                        if (k && strncmp(src, "data:", 5) != 0) got_src = 1;
+                    }
+                }
+                if (!got_src || w == 1 || hh == 1) {
                     if (has_alt) { put_str("["); put_str(alt); put_str("]"); }
                 } else if (d->nimgs < 200) {
                     if (d->nimgs >= d->imcap) {

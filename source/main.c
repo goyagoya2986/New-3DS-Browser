@@ -24,7 +24,6 @@
 #define MAX_IMG_PIXELS 1600000LL
 #define URL_MAX 1024
 #define HIST_MAX 32
-
 #define SOC_ALIGN      0x1000
 #define SOC_BUFFERSIZE 0x100000
 
@@ -42,7 +41,10 @@
 #define COL_TBTX  C2D_Color32(255, 255, 255, 255)
 
 /* ---------- グローバル ---------- */
-static u32 *soc_buffer = NULL;
+static u32 *soc_buffer;
+static CURL *g_curl;
+static const char *g_referer;     /* 画像取得時にページURLを送る(ホットリンク対策サイト向け) */
+static int g_is_image;      /* 使い回して接続(TLS)とCookieを再利用する */
 static C2D_Font font;
 static C2D_TextBuf pageBuf, uiBuf, barBuf, measBuf;
 static C3D_RenderTarget *topT, *botT;
@@ -69,6 +71,7 @@ static float page_h;
 static C2D_Text *btx;
 static unsigned char *bpar;
 static int *lfb;    /* リンクごとの最初のBox */
+static float *imgy; /* 画像ごとの縦位置(表示に近い順に読み込むため) */
 
 static struct { float y, x, lineh, gap; int has, first, align, any; } L;
 
@@ -84,6 +87,7 @@ static ImgSt *ist;
 static int nist, img_next;
 static size_t tex_total;
 static int need_relayout;
+static int pending_msg_done;
 
 /* ---------- 履歴 ---------- */
 typedef struct { char url[URL_MAX]; float panx, pany, zoom; } Hist;
@@ -324,6 +328,13 @@ static void layout(void) {
         int lk = doc.items[boxes[b].item].link;
         if (lk >= 0 && lk < doc.nlinks && lfb[lk] < 0) lfb[lk] = b;
     }
+    free(imgy);
+    imgy = malloc((size_t)(doc.nimgs ? doc.nimgs : 1) * sizeof(float));
+    for (int i = 0; i < doc.nimgs; i++) imgy[i] = -1.0f;
+    for (int b = 0; b < nboxes; b++) {
+        const Item *it = &doc.items[boxes[b].item];
+        if (it->type == IT_IMG && imgy[it->a] < 0) imgy[it->a] = boxes[b].y;
+    }
     C2D_TextBufClear(pageBuf);
 }
 
@@ -415,59 +426,45 @@ static void focus_box(int b) {
 
 /* ---------- 通信 ---------- */
 static char post_store[8192] __attribute__((aligned(4)));
-static int g_js_required;   /* GoogleがJS必須ページを返したら1 */
-static int engine;          /* 0=Google 1=DuckDuckGo */
+static int engine;          /* 検索エンジン番号 */
 
-/* Googleには、JavaScriptなしのテキストブラウザとして名乗る(検索結果を返してもらうため) */
-static const char *ua_for(const char *url) {
-    const char *h = strstr(url, "://");
-    if (h) {
-        h += 3;
-        const char *e = strchr(h, '/');
-        size_t l = e ? (size_t)(e - h) : strlen(h);
-        char host[128];
-        if (l >= sizeof host) l = sizeof host - 1;
-        memcpy(host, h, l);
-        host[l] = 0;
-        if (strstr(host, "google.") && !strstr(host, "gstatic") && !strstr(host, "googleapis"))
-            return "Lynx/2.9.0 libwww-FM/2.14 SSL-MM/1.4.1 OpenSSL/3.0.2";
-    }
-    return "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.4";
-}
+typedef struct { const char *name, *label, *url; } Engine;
+static const Engine engines[] = {
+    {"DuckDuckGo",   "DDG",   "https://html.duckduckgo.com/html/?q="},
+    {"Yahoo! JAPAN", "Yahoo", "https://search.yahoo.co.jp/search?p="},
+    {"Bing",         "Bing",  "https://www.bing.com/search?q="},
+    {"Brave",        "Brave", "https://search.brave.com/search?q="},
+    {"Mojeek",       "MJK",   "https://www.mojeek.com/search?q="},
+};
+#define N_ENGINES ((int)(sizeof engines / sizeof engines[0]))
 
-typedef struct {
-    Buf *out;
-    size_t limit;
-} CurlWriteCtx;
-
-typedef struct {
-    char *ctype;
-    size_t cts;
-} CurlHdrCtx;
+typedef struct { Buf *out; size_t limit; } CurlWriteCtx;
+typedef struct { char *ctype; size_t cts; } CurlHdrCtx;
 
 static size_t on_curl_body(void *ptr, size_t size, size_t nmemb, void *userdata) {
     size_t n = size * nmemb;
-    CurlWriteCtx *ctx = (CurlWriteCtx *)userdata;
-    if (ctx->out->n + n > ctx->limit) {
-        size_t take = ctx->limit > ctx->out->n ? ctx->limit - ctx->out->n : 0;
-        if (take > 0) buf_add(ctx->out, (const char *)ptr, take);
-        return 0; /* 上限到達で転送停止 */
+    CurlWriteCtx *c = (CurlWriteCtx *)userdata;
+    if (c->out->n + n > c->limit) {
+        size_t take = c->limit > c->out->n ? c->limit - c->out->n : 0;
+        if (take > 0) buf_add(c->out, (const char *)ptr, take);
+        return 0;                                  /* 上限に達したら転送を止める */
     }
-    buf_add(ctx->out, (const char *)ptr, n);
+    buf_add(c->out, (const char *)ptr, n);
     return n;
 }
 
 static size_t on_curl_header(char *buffer, size_t size, size_t nitems, void *userdata) {
     size_t total = size * nitems;
-    CurlHdrCtx *ctx = (CurlHdrCtx *)userdata;
+    CurlHdrCtx *c = (CurlHdrCtx *)userdata;
+    if (total >= 5 && strncmp(buffer, "HTTP/", 5) == 0) c->ctype[0] = 0;   /* リダイレクト前の値を捨てる */
     if (total > 13 && strncasecmp(buffer, "Content-Type:", 13) == 0) {
         const char *v = buffer + 13;
         size_t rem = total - 13;
         while (rem > 0 && (*v == ' ' || *v == '\t')) { v++; rem--; }
         while (rem > 0 && (v[rem - 1] == '\r' || v[rem - 1] == '\n' || v[rem - 1] == ' ')) rem--;
-        if (rem >= ctx->cts) rem = ctx->cts - 1;
-        memcpy(ctx->ctype, v, rem);
-        ctx->ctype[rem] = 0;
+        if (rem >= c->cts) rem = c->cts - 1;
+        memcpy(c->ctype, v, rem);
+        c->ctype[rem] = 0;
     }
     return total;
 }
@@ -475,53 +472,49 @@ static size_t on_curl_header(char *buffer, size_t size, size_t nitems, void *use
 static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
                  char *ctype, size_t cts, char *finalurl, size_t fsz) {
     ctype[0] = 0;
-    CURL *curl = curl_easy_init();
-    if (!curl) {
-        snprintf(status, sizeof status, "curl初期化失敗");
-        return 0;
-    }
+    if (!g_curl) g_curl = curl_easy_init();
+    if (!g_curl) { snprintf(status, sizeof status, "curl初期化失敗"); return 0; }
+    curl_easy_reset(g_curl);          /* 接続・Cookieは残り、設定だけ初期化される */
 
     CurlWriteCtx wctx = { out, limit };
     CurlHdrCtx hctx = { ctype, cts };
-    struct curl_slist *hdrs = NULL;
-    hdrs = curl_slist_append(hdrs, "Accept-Language: ja,en;q=0.8");
+    struct curl_slist *hdrs = curl_slist_append(NULL, "Accept-Language: ja,en;q=0.8");
+    if (g_is_image) hdrs = curl_slist_append(hdrs, "Accept: image/png,image/jpeg,image/gif,image/bmp,*/*;q=0.1");
 
-    curl_easy_setopt(curl, CURLOPT_URL, url0);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, ua_for(url0));
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 8L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, on_curl_body);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &wctx);
-    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, on_curl_header);
-    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hctx);
-
+    curl_easy_setopt(g_curl, CURLOPT_URL, url0);
+    curl_easy_setopt(g_curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.6");
+    curl_easy_setopt(g_curl, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(g_curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(g_curl, CURLOPT_MAXREDIRS, 8L);
+    curl_easy_setopt(g_curl, CURLOPT_TIMEOUT, 25L);
+    curl_easy_setopt(g_curl, CURLOPT_CONNECTTIMEOUT, 12L);
+    curl_easy_setopt(g_curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(g_curl, CURLOPT_SSL_VERIFYPEER, 0L);   /* 証明書は検証しない */
+    curl_easy_setopt(g_curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(g_curl, CURLOPT_ACCEPT_ENCODING, "");
+    if (g_referer && g_referer[0]) curl_easy_setopt(g_curl, CURLOPT_REFERER, g_referer);
+    curl_easy_setopt(g_curl, CURLOPT_COOKIEFILE, "");       /* Cookieをメモリ上で保持(終了で消える) */
+    curl_easy_setopt(g_curl, CURLOPT_WRITEFUNCTION, on_curl_body);
+    curl_easy_setopt(g_curl, CURLOPT_WRITEDATA, &wctx);
+    curl_easy_setopt(g_curl, CURLOPT_HEADERFUNCTION, on_curl_header);
+    curl_easy_setopt(g_curl, CURLOPT_HEADERDATA, &hctx);
     if (post) {
-        curl_easy_setopt(curl, CURLOPT_POST, 1L);
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, post);
+        curl_easy_setopt(g_curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(g_curl, CURLOPT_POSTFIELDS, post);
     }
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = curl_easy_perform(g_curl);
     long code = 0;
     char *eff = NULL;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff);
+    curl_easy_getinfo(g_curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_getinfo(g_curl, CURLINFO_EFFECTIVE_URL, &eff);
     snprintf(finalurl, fsz, "%s", eff ? eff : url0);
-
     curl_slist_free_all(hdrs);
-    curl_easy_cleanup(curl);
 
     if (res != CURLE_OK && !(res == CURLE_WRITE_ERROR && out->n >= limit)) {
-        snprintf(status, sizeof status, "curl failed (%d): %s", (int)res, curl_easy_strerror(res));
+        snprintf(status, sizeof status, "curl失敗(%d): %s", (int)res, curl_easy_strerror(res));
         return 0;
     }
-
     snprintf(status, sizeof status, "HTTP %ld / %u bytes", code, (unsigned)out->n);
     return 1;
 }
@@ -572,13 +565,13 @@ static int has_ext(const char *url, const char *ext) {
     return l >= el && strncasecmp(url + l - el, ext, el) == 0;
 }
 
-/* RGBA画像を3DSのテクスチャ形式(8x8タイル+Z字配置、縦反転)に並べ替える */
+/* RGBA画像を3DSのテクスチャ形式(8x8タイル+Z字配置)に並べ替える(tex3dsと同じ配置) */
 static void swizzle_rgba(const unsigned char *px, int nw, int nh, C3D_Tex *tex) {
     unsigned tw = tex->width, th = tex->height;
     u32 *dst = (u32 *)tex->data;
     memset(dst, 0, (size_t)tw * th * 4);
     for (int y = 0; y < nh; y++) {
-        unsigned r = th - 1 - (unsigned)y;
+        unsigned r = (unsigned)y;   /* tex3ds同様、反転しない(先頭行=画像の上端) */
         for (int x = 0; x < nw; x++) {
             const unsigned char *p = px + ((size_t)y * nw + x) * 4;
             unsigned xi = (unsigned)x;
@@ -602,7 +595,11 @@ static void load_one_image(int i) {
     char ct[96], fin[URL_MAX];
     char saved[sizeof status];
     snprintf(saved, sizeof saved, "%s", status);
+    g_referer = cur_url;
+    g_is_image = 1;
     int ok = fetch(im->url, NULL, MAX_IMG_BYTES, &raw, ct, sizeof ct, fin, sizeof fin);
+    g_is_image = 0;
+    g_referer = NULL;
     snprintf(status, sizeof status, "%s", saved);
     if (!ok || !raw.d || raw.n < 16) { free(raw.d); return; }
 
@@ -654,18 +651,34 @@ static void load_one_image(int i) {
 static void draw_frame(void);
 
 static void pump_images(void) {
-    while (img_next < nist && ist[img_next].st != 0) img_next++;
-    if (img_next >= nist) return;
-    snprintf(status, sizeof status, "画像を読み込み中 %d/%d", img_next + 1, nist);
+    /* いま見ている位置に近い未読込の画像を選ぶ(遠いものはスクロールしてから読む) */
+    float cy = pany + CANVAS_H / 2;
+    int best = -1;
+    float bestd = 0;
+    int done = 0, failed = 0;
+    for (int i = 0; i < nist; i++) {
+        if (ist[i].st == 1) done++;
+        else if (ist[i].st == 2) failed++;
+        else {
+            float y = imgy && imgy[i] >= 0 ? imgy[i] * zoom : 0;
+            float d = fabsf(y - cy);
+            if (best < 0 || d < bestd) { best = i; bestd = d; }
+        }
+    }
+    if (best < 0 || bestd > CANVAS_H * 1.5f) {
+        if (nist > 0 && !pending_msg_done) {
+            pending_msg_done = 1;
+            snprintf(status, sizeof status, "画像 %d枚表示 / %d枚失敗(全%d枚)", done, failed, nist);
+            ui_dirty = 1;
+        }
+        return;
+    }
+    pending_msg_done = 0;
+    snprintf(status, sizeof status, "画像を読み込み中 %d/%d", done + failed + 1, nist);
     ui_dirty = 1;
     draw_frame();
-    int i = img_next++;
-    load_one_image(i);
+    load_one_image(best);
     need_relayout = 1;
-    if (img_next >= nist) {
-        snprintf(status, sizeof status, "%s", doc.title[0] ? doc.title : cur_url);
-        ui_dirty = 1;
-    }
 }
 
 /* ---------- ページ読み込み ---------- */
@@ -682,6 +695,7 @@ static void install_doc(Doc *nd, const char *url) {
     doc = *nd;
     snprintf(cur_url, sizeof cur_url, "%s", url);
     nist = doc.nimgs;
+    pending_msg_done = 0;
     ist = calloc((size_t)(nist ? nist : 1), sizeof(ImgSt));
     sel = -1;
     layout();
@@ -725,7 +739,6 @@ static int load_page(const char *url, const char *post, int keep_view) {
     free(raw.d);
     if (!utf) { snprintf(status, sizeof status, "メモリ不足"); ui_dirty = 1; return 0; }
 
-    if (strstr(utf, "/httpservice/retry/enablejs")) g_js_required = 1;
     Doc nd;
     doc_init(&nd);
     doc_parse(&nd, utf, fin);
@@ -820,15 +833,7 @@ static void go_input(const char *in) {
         else k += (size_t)snprintf(q + k, 4, "%%%02X", c);
     }
     q[k] = 0;
-    if (engine == 0) {
-        g_js_required = 0;
-        snprintf(url, sizeof url, "https://www.google.com/search?q=%s&hl=ja", q);
-        if (navigate(url, NULL) && !g_js_required) return;
-        if (!g_js_required) return;      /* 通信失敗などはそのまま */
-        snprintf(status, sizeof status, "GoogleはJS必須のためDuckDuckGoで検索します");
-        ui_dirty = 1;
-    }
-    snprintf(url, sizeof url, "https://html.duckduckgo.com/html/?q=%s", q);
+    snprintf(url, sizeof url, "%s%s", engines[engine].url, q);
     navigate(url, NULL);
 }
 
@@ -1012,9 +1017,9 @@ static void draw_page(int bottom) {
 enum { B_BACK, B_FWD, B_RELOAD, B_URL, B_ENGINE, B_ZOUT, B_ZIN, B_COUNT };
 typedef struct { float x, y, w, h; C2D_Text t; float tw, th; } Btn;
 static Btn btns[B_COUNT];
-static const char *blabels[B_COUNT] = {"戻る", "進む", "更新", "URL", "検索G", "－", "＋"};
-static C2D_Text tEngD;
-static float tEngDw;
+static const char *blabels[B_COUNT] = {"戻る", "進む", "更新", "URL", "DDG", "－", "＋"};
+static C2D_Text tEng[N_ENGINES];
+static float tEngW[N_ENGINES];
 static C2D_Text tBar;
 static int pressed = -1;
 
@@ -1058,10 +1063,12 @@ static void init_ui(void) {
         C2D_TextOptimize(&btns[i].t);
         C2D_TextGetDimensions(&btns[i].t, 0.5f, 0.5f, &btns[i].tw, &btns[i].th);
     }
-    float h2;
-    parse_line(&tEngD, uiBuf, "検索D");
-    C2D_TextOptimize(&tEngD);
-    C2D_TextGetDimensions(&tEngD, 0.5f, 0.5f, &tEngDw, &h2);
+    for (int e = 0; e < N_ENGINES; e++) {
+        float h2;
+        parse_line(&tEng[e], uiBuf, engines[e].label);
+        C2D_TextOptimize(&tEng[e]);
+        C2D_TextGetDimensions(&tEng[e], 0.42f, 0.42f, &tEngW[e], &h2);
+    }
 }
 
 static int hit_button(int px, int py) {
@@ -1080,9 +1087,9 @@ static void draw_bar(void) {
     for (int i = 0; i < B_COUNT; i++) {
         Btn *b = &btns[i];
         C2D_DrawRectSolid(b->x, b->y, 0.0f, b->w, b->h, i == pressed ? COL_TBP : COL_TB);
-        if (i == B_ENGINE && engine == 1)
-            C2D_DrawText(&tEngD, C2D_WithColor, b->x + (b->w - tEngDw) / 2, b->y + (b->h - b->th) / 2,
-                         0.0f, 0.5f, 0.5f, COL_TBTX);
+        if (i == B_ENGINE)
+            C2D_DrawText(&tEng[engine], C2D_WithColor, b->x + (b->w - tEngW[engine]) / 2,
+                         b->y + (b->h - b->th) / 2, 0.0f, 0.42f, 0.42f, COL_TBTX);
         else
             C2D_DrawText(&b->t, C2D_WithColor, b->x + (b->w - b->tw) / 2, b->y + (b->h - b->th) / 2,
                          0.0f, 0.5f, 0.5f, COL_TBTX);
@@ -1109,8 +1116,8 @@ static void do_action(int id) {
     case B_RELOAD: reload_page(); break;
     case B_URL:    prompt_url(); break;
     case B_ENGINE:
-        engine = !engine;
-        snprintf(status, sizeof status, "検索エンジン: %s", engine ? "DuckDuckGo" : "Google");
+        engine = (engine + 1) % N_ENGINES;
+        snprintf(status, sizeof status, "検索エンジン: %s", engines[engine].name);
         ui_dirty = 1;
         break;
     case B_ZOUT:   set_zoom(zoom * 0.8f); break;
@@ -1131,7 +1138,6 @@ int main(void) {
     soc_buffer = (u32 *)memalign(SOC_ALIGN, SOC_BUFFERSIZE);
     int http_ok = soc_buffer && R_SUCCEEDED(socInit(soc_buffer, SOC_BUFFERSIZE));
     if (http_ok) curl_global_init(CURL_GLOBAL_DEFAULT);
-
     font = C2D_FontLoadSystem(CFG_REGION_JPN);
 
     pageBuf = C2D_TextBufNew(40000);
@@ -1155,11 +1161,11 @@ int main(void) {
         Doc nd;
         doc_init(&nd);
         doc_parse(&nd,
-            "<h2>3DS Browser v0.4</h2>"
+            "<h2>3DS Browser v0.6</h2>"
             "<p>下画面の「URL」かXボタンでアドレスを入力します。キーワードを入れると検索します。</p>"
             "<p>スティック / 十字キー: ページを動かす<br>L / R: 縮小 / 拡大<br>"
             "下画面をドラッグ: ページを動かす<br>下画面をタップ: リンク・入力欄・ボタン<br>"
-            "ZL / ZR: リンクを選択、Aで開く<br>B: 戻る Y: 更新 SELECT: 操作バーの表示切替<br>下の「検索G/D」: 検索エンジン切替(Google / DuckDuckGo)<br>START: 終了</p>",
+            "ZL / ZR: リンクを選択、Aで開く<br>B: 戻る　Y: 更新　SELECT: 操作バーの表示切替<br>下の検索ボタン: 検索エンジン切替(DDG / Yahoo / Bing / Brave / Mojeek)<br>START: 終了</p>",
             "http://localhost/");
         install_doc(&nd, "");
     }
@@ -1242,6 +1248,7 @@ int main(void) {
     C2D_TextBufDelete(barBuf);
     C2D_TextBufDelete(measBuf);
     if (font) C2D_FontFree(font);
+    if (g_curl) curl_easy_cleanup(g_curl);
     if (http_ok) {
         curl_global_cleanup();
         socExit();
