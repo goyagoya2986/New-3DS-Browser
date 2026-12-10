@@ -409,6 +409,25 @@ static void focus_box(int b) {
 
 /* ---------- 通信 ---------- */
 static char post_store[8192] __attribute__((aligned(4)));
+static int g_js_required;   /* GoogleがJS必須ページを返したら1 */
+static int engine;          /* 0=Google 1=DuckDuckGo */
+
+/* Googleには、JavaScriptなしのテキストブラウザとして名乗る(検索結果を返してもらうため) */
+static const char *ua_for(const char *url) {
+    const char *h = strstr(url, "://");
+    if (h) {
+        h += 3;
+        const char *e = strchr(h, '/');
+        size_t l = e ? (size_t)(e - h) : strlen(h);
+        char host[128];
+        if (l >= sizeof host) l = sizeof host - 1;
+        memcpy(host, h, l);
+        host[l] = 0;
+        if (strstr(host, "google.") && !strstr(host, "gstatic") && !strstr(host, "googleapis"))
+            return "Lynx/2.9.0 libwww-FM/2.14 SSL-MM/1.4.1 OpenSSL/3.0.2";
+    }
+    return "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.4";
+}
 
 static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
                  char *ctype, size_t cts, char *finalurl, size_t fsz) {
@@ -428,7 +447,7 @@ static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
         }
         httpcSetSSLOpt(&ctx, SSLCOPT_DisableVerify);
         httpcSetKeepAlive(&ctx, HTTPC_KEEPALIVE_ENABLED);
-        httpcAddRequestHeaderField(&ctx, "User-Agent", "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.3");
+        httpcAddRequestHeaderField(&ctx, "User-Agent", ua_for(url));
         httpcAddRequestHeaderField(&ctx, "Accept-Language", "ja,en;q=0.8");
         httpcAddRequestHeaderField(&ctx, "Connection", "Keep-Alive");
         if (post) {
@@ -683,6 +702,7 @@ static int load_page(const char *url, const char *post, int keep_view) {
     free(raw.d);
     if (!utf) { snprintf(status, sizeof status, "メモリ不足"); ui_dirty = 1; return 0; }
 
+    if (strstr(utf, "/httpservice/retry/enablejs")) g_js_required = 1;
     Doc nd;
     doc_init(&nd);
     doc_parse(&nd, utf, fin);
@@ -777,6 +797,14 @@ static void go_input(const char *in) {
         else k += (size_t)snprintf(q + k, 4, "%%%02X", c);
     }
     q[k] = 0;
+    if (engine == 0) {
+        g_js_required = 0;
+        snprintf(url, sizeof url, "https://www.google.com/search?q=%s&hl=ja", q);
+        if (navigate(url, NULL) && !g_js_required) return;
+        if (!g_js_required) return;      /* 通信失敗などはそのまま */
+        snprintf(status, sizeof status, "GoogleはJS必須のためDuckDuckGoで検索します");
+        ui_dirty = 1;
+    }
     snprintf(url, sizeof url, "https://html.duckduckgo.com/html/?q=%s", q);
     navigate(url, NULL);
 }
@@ -958,10 +986,12 @@ static void draw_page(int bottom) {
 }
 
 /* ---------- 操作バー ---------- */
-enum { B_BACK, B_FWD, B_RELOAD, B_URL, B_ZOUT, B_ZIN, B_COUNT };
+enum { B_BACK, B_FWD, B_RELOAD, B_URL, B_ENGINE, B_ZOUT, B_ZIN, B_COUNT };
 typedef struct { float x, y, w, h; C2D_Text t; float tw, th; } Btn;
 static Btn btns[B_COUNT];
-static const char *blabels[B_COUNT] = {"戻る", "進む", "更新", "URL", "－", "＋"};
+static const char *blabels[B_COUNT] = {"戻る", "進む", "更新", "URL", "検索G", "－", "＋"};
+static C2D_Text tEngD;
+static float tEngDw;
 static C2D_Text tBar;
 static int pressed = -1;
 
@@ -997,14 +1027,18 @@ static void rebuild_bar(void) {
 
 static void init_ui(void) {
     for (int i = 0; i < B_COUNT; i++) {
-        btns[i].x = 4.0f + 52.0f * i;
+        btns[i].x = 3.0f + 45.0f * i;
         btns[i].y = 240.0f - 28.0f;
-        btns[i].w = 48.0f;
+        btns[i].w = 42.0f;
         btns[i].h = 24.0f;
         parse_line(&btns[i].t, uiBuf, blabels[i]);
         C2D_TextOptimize(&btns[i].t);
         C2D_TextGetDimensions(&btns[i].t, 0.5f, 0.5f, &btns[i].tw, &btns[i].th);
     }
+    float h2;
+    parse_line(&tEngD, uiBuf, "検索D");
+    C2D_TextOptimize(&tEngD);
+    C2D_TextGetDimensions(&tEngD, 0.5f, 0.5f, &tEngDw, &h2);
 }
 
 static int hit_button(int px, int py) {
@@ -1023,8 +1057,12 @@ static void draw_bar(void) {
     for (int i = 0; i < B_COUNT; i++) {
         Btn *b = &btns[i];
         C2D_DrawRectSolid(b->x, b->y, 0.0f, b->w, b->h, i == pressed ? COL_TBP : COL_TB);
-        C2D_DrawText(&b->t, C2D_WithColor, b->x + (b->w - b->tw) / 2, b->y + (b->h - b->th) / 2,
-                     0.0f, 0.5f, 0.5f, COL_TBTX);
+        if (i == B_ENGINE && engine == 1)
+            C2D_DrawText(&tEngD, C2D_WithColor, b->x + (b->w - tEngDw) / 2, b->y + (b->h - b->th) / 2,
+                         0.0f, 0.5f, 0.5f, COL_TBTX);
+        else
+            C2D_DrawText(&b->t, C2D_WithColor, b->x + (b->w - b->tw) / 2, b->y + (b->h - b->th) / 2,
+                         0.0f, 0.5f, 0.5f, COL_TBTX);
     }
 }
 
@@ -1047,6 +1085,11 @@ static void do_action(int id) {
     case B_FWD:    if (hpos >= 0 && hpos + 1 < hcount) go_hist(hpos + 1); break;
     case B_RELOAD: reload_page(); break;
     case B_URL:    prompt_url(); break;
+    case B_ENGINE:
+        engine = !engine;
+        snprintf(status, sizeof status, "検索エンジン: %s", engine ? "DuckDuckGo" : "Google");
+        ui_dirty = 1;
+        break;
     case B_ZOUT:   set_zoom(zoom * 0.8f); break;
     case B_ZIN:    set_zoom(zoom * 1.25f); break;
     }
@@ -1086,11 +1129,11 @@ int main(void) {
         Doc nd;
         doc_init(&nd);
         doc_parse(&nd,
-            "<h2>3DS Browser v0.3</h2>"
+            "<h2>3DS Browser v0.4</h2>"
             "<p>下画面の「URL」かXボタンでアドレスを入力します。キーワードを入れると検索します。</p>"
             "<p>スティック / 十字キー: ページを動かす<br>L / R: 縮小 / 拡大<br>"
             "下画面をドラッグ: ページを動かす<br>下画面をタップ: リンク・入力欄・ボタン<br>"
-            "ZL / ZR: リンクを選択、Aで開く<br>B: 戻る　Y: 更新　SELECT: 操作バーの表示切替<br>START: 終了</p>",
+            "ZL / ZR: リンクを選択、Aで開く<br>B: 戻る　Y: 更新　SELECT: 操作バーの表示切替<br>下の「検索G/D」: 検索エンジン切替(Google / DuckDuckGo)<br>START: 終了</p>",
             "http://localhost/");
         install_doc(&nd, "");
     }

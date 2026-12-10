@@ -310,11 +310,56 @@ static char *dupstr(const char *s) {
     return r;
 }
 
+/* GoogleのリダイレクトURL(/url?q=実URL)を実URLに直す */
+static void unwrap_redirect(char *u) {
+    const char *h = strstr(u, "://");
+    if (!h) return;
+    h += 3;
+    const char *pe = strchr(h, '/');
+    if (!pe) return;
+    const char *g = strstr(h, "google.");
+    if (!g || g > pe) return;
+    if (strncmp(pe, "/url?", 5)) return;
+    const char *p = pe + 5;
+    while (*p) {
+        const char *val = NULL;
+        if (!strncmp(p, "q=", 2)) val = p + 2;
+        else if (!strncmp(p, "url=", 4)) val = p + 4;
+        if (val) {
+            char out[HTML_URL_MAX];
+            size_t k = 0;
+            for (const char *v = val; *v && *v != '&' && k + 1 < sizeof out; v++) {
+                if (*v == '%' && isxdigit((unsigned char)v[1]) && isxdigit((unsigned char)v[2])) {
+                    char hx[3] = {v[1], v[2], 0};
+                    long cv = strtol(hx, NULL, 16);
+                    if (cv >= 0x21 && cv < 0x7F && cv != '%' && cv != '&' && cv != '#' && cv != '?') {
+                        out[k++] = (char)cv;                 /* 通常の文字は戻す */
+                    } else if (k + 3 < sizeof out) {         /* 日本語などは %XX のまま */
+                        out[k++] = '%'; out[k++] = v[1]; out[k++] = v[2];
+                    }
+                    v += 2;
+                } else out[k++] = *v == '+' ? ' ' : *v;
+            }
+            out[k] = 0;
+            if (!strncmp(out, "http://", 7) || !strncmp(out, "https://", 8)) {
+                for (char *c = out; *c; c++) if (*c == ' ') *c = '+';
+                size_t ol = strlen(out);
+                if (ol <= strlen(u)) memcpy(u, out, ol + 1);
+            }
+            return;
+        }
+        const char *amp = strchr(p, '&');
+        if (!amp) return;
+        p = amp + 1;
+    }
+}
+
 static int add_link(const char *base, const char *href) {
     while (isspace((unsigned char)*href)) href++;
     if (!*href || href[0] == '#') return -1;
     char u[HTML_URL_MAX];
     resolve_url(base, href, u, sizeof u);
+    unwrap_redirect(u);
     if (strncmp(u, "http://", 7) && strncmp(u, "https://", 8)) return -1;
     if (D->nlinks >= 5000) return -1;
     if (D->nlinks >= D->lcap) {
