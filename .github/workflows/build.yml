@@ -1,4 +1,3 @@
-
 name: Build 3DS Browser
 
 on:
@@ -16,7 +15,7 @@ jobs:
       - name: Install dependencies
         run: |
           echo 'Server = https://downloads.devkitpro.org/packages' > /opt/devkitpro/pacman/etc/pacman.d/devkitpro-mirrorlist
-          dkp-pacman -Syu --noconfirm 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib
+          dkp-pacman -Syu --noconfirm 3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib 3ds-libwebp
       - name: Build
         run: make
       - name: Upload artifact
