@@ -8,6 +8,7 @@
 #include <ctype.h>
 #include <malloc.h>
 #include <curl/curl.h>
+#include <webp/decode.h>
 #define STBI_NO_STDIO
 #include "stb_image.h"
 #include "html.h"
@@ -43,8 +44,8 @@
 /* ---------- グローバル ---------- */
 static u32 *soc_buffer;
 static CURL *g_curl;
-static const char *g_referer;     /* 画像取得時にページURLを送る(ホットリンク対策サイト向け) */
-static int g_is_image;      /* 使い回して接続(TLS)とCookieを再利用する */
+static const char *g_referer;
+static int g_is_image;
 static C2D_Font font;
 static C2D_TextBuf pageBuf, uiBuf, barBuf, measBuf;
 static C3D_RenderTarget *topT, *botT;
@@ -52,6 +53,7 @@ static C3D_RenderTarget *topT, *botT;
 static Doc doc;
 static char cur_url[URL_MAX];
 static char status[160];
+static char last_img_err[96];
 
 static float cpw[0x10000];
 static float baseH = 30.0f;   /* scale=1.0 の行高 */
@@ -447,7 +449,7 @@ static size_t on_curl_body(void *ptr, size_t size, size_t nmemb, void *userdata)
     if (c->out->n + n > c->limit) {
         size_t take = c->limit > c->out->n ? c->limit - c->out->n : 0;
         if (take > 0) buf_add(c->out, (const char *)ptr, take);
-        return 0;                                  /* 上限に達したら転送を止める */
+        return 0;
     }
     buf_add(c->out, (const char *)ptr, n);
     return n;
@@ -456,7 +458,7 @@ static size_t on_curl_body(void *ptr, size_t size, size_t nmemb, void *userdata)
 static size_t on_curl_header(char *buffer, size_t size, size_t nitems, void *userdata) {
     size_t total = size * nitems;
     CurlHdrCtx *c = (CurlHdrCtx *)userdata;
-    if (total >= 5 && strncmp(buffer, "HTTP/", 5) == 0) c->ctype[0] = 0;   /* リダイレクト前の値を捨てる */
+    if (total >= 5 && strncmp(buffer, "HTTP/", 5) == 0) c->ctype[0] = 0;
     if (total > 13 && strncasecmp(buffer, "Content-Type:", 13) == 0) {
         const char *v = buffer + 13;
         size_t rem = total - 13;
@@ -470,16 +472,17 @@ static size_t on_curl_header(char *buffer, size_t size, size_t nitems, void *use
 }
 
 static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
-                 char *ctype, size_t cts, char *finalurl, size_t fsz) {
+                 char *ctype, size_t cts, char *finalurl, size_t fsz, long *out_code) {
     ctype[0] = 0;
+    if (out_code) *out_code = 0;
     if (!g_curl) g_curl = curl_easy_init();
     if (!g_curl) { snprintf(status, sizeof status, "curl初期化失敗"); return 0; }
-    curl_easy_reset(g_curl);          /* 接続・Cookieは残り、設定だけ初期化される */
+    curl_easy_reset(g_curl);
 
     CurlWriteCtx wctx = { out, limit };
     CurlHdrCtx hctx = { ctype, cts };
     struct curl_slist *hdrs = curl_slist_append(NULL, "Accept-Language: ja,en;q=0.8");
-    if (g_is_image) hdrs = curl_slist_append(hdrs, "Accept: image/png,image/jpeg,image/gif,image/bmp,*/*;q=0.1");
+    if (g_is_image) hdrs = curl_slist_append(hdrs, "Accept: image/webp,image/png,image/jpeg,image/gif,image/bmp,*/*;q=0.5");
 
     curl_easy_setopt(g_curl, CURLOPT_URL, url0);
     curl_easy_setopt(g_curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.6");
@@ -489,11 +492,11 @@ static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
     curl_easy_setopt(g_curl, CURLOPT_TIMEOUT, 25L);
     curl_easy_setopt(g_curl, CURLOPT_CONNECTTIMEOUT, 12L);
     curl_easy_setopt(g_curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(g_curl, CURLOPT_SSL_VERIFYPEER, 0L);   /* 証明書は検証しない */
+    curl_easy_setopt(g_curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(g_curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(g_curl, CURLOPT_ACCEPT_ENCODING, "");
     if (g_referer && g_referer[0]) curl_easy_setopt(g_curl, CURLOPT_REFERER, g_referer);
-    curl_easy_setopt(g_curl, CURLOPT_COOKIEFILE, "");       /* Cookieをメモリ上で保持(終了で消える) */
+    curl_easy_setopt(g_curl, CURLOPT_COOKIEFILE, "");
     curl_easy_setopt(g_curl, CURLOPT_WRITEFUNCTION, on_curl_body);
     curl_easy_setopt(g_curl, CURLOPT_WRITEDATA, &wctx);
     curl_easy_setopt(g_curl, CURLOPT_HEADERFUNCTION, on_curl_header);
@@ -509,6 +512,7 @@ static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
     curl_easy_getinfo(g_curl, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_getinfo(g_curl, CURLINFO_EFFECTIVE_URL, &eff);
     snprintf(finalurl, fsz, "%s", eff ? eff : url0);
+    if (out_code) *out_code = code;
     curl_slist_free_all(hdrs);
 
     if (res != CURLE_OK && !(res == CURLE_WRITE_ERROR && out->n >= limit)) {
@@ -565,13 +569,17 @@ static int has_ext(const char *url, const char *ext) {
     return l >= el && strncasecmp(url + l - el, ext, el) == 0;
 }
 
+static int is_webp_data(const unsigned char *d, size_t n) {
+    return n >= 12 && memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0;
+}
+
 /* RGBA画像を3DSのテクスチャ形式(8x8タイル+Z字配置)に並べ替える(tex3dsと同じ配置) */
 static void swizzle_rgba(const unsigned char *px, int nw, int nh, C3D_Tex *tex) {
     unsigned tw = tex->width, th = tex->height;
     u32 *dst = (u32 *)tex->data;
     memset(dst, 0, (size_t)tw * th * 4);
     for (int y = 0; y < nh; y++) {
-        unsigned r = (unsigned)y;   /* tex3ds同様、反転しない(先頭行=画像の上端) */
+        unsigned r = (unsigned)y;
         for (int x = 0; x < nw; x++) {
             const unsigned char *p = px + ((size_t)y * nw + x) * 4;
             unsigned xi = (unsigned)x;
@@ -587,28 +595,70 @@ static void load_one_image(int i) {
     ImgSt *s = &ist[i];
     const Img *im = &doc.imgs[i];
     s->st = 2;
-    if (has_ext(im->url, ".svg") || has_ext(im->url, ".webp") || has_ext(im->url, ".ico") ||
-        has_ext(im->url, ".avif")) return;
-    if (tex_total > MAX_TEX_TOTAL) return;
+    if (has_ext(im->url, ".svg")) {
+        snprintf(last_img_err, sizeof last_img_err, "SVG非対応");
+        return;
+    }
+    if (tex_total > MAX_TEX_TOTAL) {
+        snprintf(last_img_err, sizeof last_img_err, "VRAM上限");
+        return;
+    }
 
     Buf raw = {0};
     char ct[96], fin[URL_MAX];
     char saved[sizeof status];
+    long code = 0;
     snprintf(saved, sizeof saved, "%s", status);
     g_referer = cur_url;
     g_is_image = 1;
-    int ok = fetch(im->url, NULL, MAX_IMG_BYTES, &raw, ct, sizeof ct, fin, sizeof fin);
+    int ok = fetch(im->url, NULL, MAX_IMG_BYTES, &raw, ct, sizeof ct, fin, sizeof fin, &code);
     g_is_image = 0;
     g_referer = NULL;
+    if (!ok) {
+        snprintf(last_img_err, sizeof last_img_err, "%.60s", status);
+        snprintf(status, sizeof status, "%s", saved);
+        free(raw.d);
+        return;
+    }
     snprintf(status, sizeof status, "%s", saved);
-    if (!ok || !raw.d || raw.n < 16) { free(raw.d); return; }
+
+    if (code >= 400 || !raw.d || raw.n < 16) {
+        snprintf(last_img_err, sizeof last_img_err, "HTTP %ld (%uB)", code, (unsigned)raw.n);
+        free(raw.d);
+        return;
+    }
 
     int w = 0, h = 0, comp = 0;
-    if (!stbi_info_from_memory((const unsigned char *)raw.d, (int)raw.n, &w, &h, &comp) ||
-        w <= 0 || h <= 0 || (long long)w * h > MAX_IMG_PIXELS) { free(raw.d); return; }
-    unsigned char *px = stbi_load_from_memory((const unsigned char *)raw.d, (int)raw.n, &w, &h, &comp, 4);
-    free(raw.d);
-    if (!px) return;
+    unsigned char *px = NULL;
+    int is_webp = is_webp_data((const unsigned char *)raw.d, raw.n);
+
+    if (is_webp) {
+        if (!WebPGetInfo((const uint8_t *)raw.d, raw.n, &w, &h) ||
+            w <= 0 || h <= 0 || (long long)w * h > MAX_IMG_PIXELS) {
+            snprintf(last_img_err, sizeof last_img_err, "WebP不正(%dx%d)", w, h);
+            free(raw.d);
+            return;
+        }
+        px = WebPDecodeRGBA((const uint8_t *)raw.d, raw.n, &w, &h);
+        free(raw.d);
+        if (!px) {
+            snprintf(last_img_err, sizeof last_img_err, "WebPデコード失敗");
+            return;
+        }
+    } else {
+        if (!stbi_info_from_memory((const unsigned char *)raw.d, (int)raw.n, &w, &h, &comp) ||
+            w <= 0 || h <= 0 || (long long)w * h > MAX_IMG_PIXELS) {
+            snprintf(last_img_err, sizeof last_img_err, "%.24s(%.24s)", stbi_failure_reason(), ct);
+            free(raw.d);
+            return;
+        }
+        px = stbi_load_from_memory((const unsigned char *)raw.d, (int)raw.n, &w, &h, &comp, 4);
+        free(raw.d);
+        if (!px) {
+            snprintf(last_img_err, sizeof last_img_err, "デコード失敗");
+            return;
+        }
+    }
 
     int nw = w, nh = h;
     unsigned char *use = px;
@@ -619,18 +669,23 @@ static void load_one_image(int i) {
         if (nw < 1) nw = 1;
         if (nh < 1) nh = 1;
         scaled = downscale(px, w, h, nw, nh);
-        if (!scaled) { stbi_image_free(px); return; }
+        if (!scaled) {
+            snprintf(last_img_err, sizeof last_img_err, "縮小メモリ不足");
+            if (is_webp) WebPFree(px); else stbi_image_free(px);
+            return;
+        }
         use = scaled;
     }
     unsigned tw = pow2_ge((unsigned)nw), th = pow2_ge((unsigned)nh);
     if (!C3D_TexInit(&s->tex, (u16)tw, (u16)th, GPU_RGBA8)) {
+        snprintf(last_img_err, sizeof last_img_err, "TexInit失敗(%ux%u)", tw, th);
         free(scaled);
-        stbi_image_free(px);
+        if (is_webp) WebPFree(px); else stbi_image_free(px);
         return;
     }
     swizzle_rgba(use, nw, nh, &s->tex);
     free(scaled);
-    stbi_image_free(px);
+    if (is_webp) WebPFree(px); else stbi_image_free(px);
 
     GSPGPU_FlushDataCache(s->tex.data, s->tex.size);
     C3D_TexSetFilter(&s->tex, GPU_LINEAR, GPU_LINEAR);
@@ -651,7 +706,6 @@ static void load_one_image(int i) {
 static void draw_frame(void);
 
 static void pump_images(void) {
-    /* いま見ている位置に近い未読込の画像を選ぶ(遠いものはスクロールしてから読む) */
     float cy = pany + CANVAS_H / 2;
     int best = -1;
     float bestd = 0;
@@ -668,7 +722,10 @@ static void pump_images(void) {
     if (best < 0 || bestd > CANVAS_H * 1.5f) {
         if (nist > 0 && !pending_msg_done) {
             pending_msg_done = 1;
-            snprintf(status, sizeof status, "画像 %d枚表示 / %d枚失敗(全%d枚)", done, failed, nist);
+            if (done == 0 && failed > 0 && last_img_err[0])
+                snprintf(status, sizeof status, "画像0/%d失敗(%s)", failed, last_img_err);
+            else
+                snprintf(status, sizeof status, "画像 %d枚表示 / %d枚失敗(全%d枚)", done, failed, nist);
             ui_dirty = 1;
         }
         return;
@@ -696,6 +753,7 @@ static void install_doc(Doc *nd, const char *url) {
     snprintf(cur_url, sizeof cur_url, "%s", url);
     nist = doc.nimgs;
     pending_msg_done = 0;
+    last_img_err[0] = 0;
     ist = calloc((size_t)(nist ? nist : 1), sizeof(ImgSt));
     sel = -1;
     layout();
@@ -715,7 +773,7 @@ static int load_page(const char *url, const char *post, int keep_view) {
 
     Buf raw = {0};
     char ctype[128], fin[URL_MAX];
-    if (!fetch(url, post, MAX_BODY, &raw, ctype, sizeof ctype, fin, sizeof fin)) {
+    if (!fetch(url, post, MAX_BODY, &raw, ctype, sizeof ctype, fin, sizeof fin, NULL)) {
         free(raw.d);
         ui_dirty = 1;
         return 0;
@@ -891,7 +949,6 @@ static void select_link(int dir) {
     if (doc.nlinks == 0) return;
     int n = sel;
     if (n < 0) {
-        /* 画面内の最初のリンクから */
         float wy = pany / zoom;
         n = -1;
         for (int i = 0; i < doc.nlinks; i++)
@@ -919,7 +976,6 @@ static const char *box_string(int b, char *tmp, size_t tsz) {
         tmp[len] = 0;
         return tmp;
     }
-    /* 入力欄 */
     const Input *in = &doc.inputs[doc.items[bx->item].a];
     const char *v = in->value ? in->value : "";
     float avail = bx->w - 10.0f, sz = S0;
@@ -946,7 +1002,6 @@ static int ensure_text(int b) {
     char tmp[1024];
     const char *s = box_string(b, tmp, sizeof tmp);
     if (!parse_line(&btx[b], pageBuf, s)) {
-        /* バッファが一杯: 全部作り直す */
         C2D_TextBufClear(pageBuf);
         memset(bpar, 0, (size_t)nboxes);
         if (!parse_line(&btx[b], pageBuf, s)) return 0;
@@ -1165,7 +1220,7 @@ int main(void) {
             "<p>下画面の「URL」かXボタンでアドレスを入力します。キーワードを入れると検索します。</p>"
             "<p>スティック / 十字キー: ページを動かす<br>L / R: 縮小 / 拡大<br>"
             "下画面をドラッグ: ページを動かす<br>下画面をタップ: リンク・入力欄・ボタン<br>"
-            "ZL / ZR: リンクを選択、Aで開く<br>B: 戻る　Y: 更新　SELECT: 操作バーの表示切替<br>下の検索ボタン: 検索エンジン切替(DDG / Yahoo / Bing / Brave / Mojeek)<br>START: 終了</p>",
+            "ZL / ZR: リンクを選択、Aで開く<br>B: 戻る Y: 更新 SELECT: 操作バーの表示切替<br>下の検索ボタン: 検索エンジン切替(DDG / Yahoo / Bing / Brave / Mojeek)<br>START: 終了</p>",
             "http://localhost/");
         install_doc(&nd, "");
     }
