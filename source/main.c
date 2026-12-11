@@ -18,6 +18,7 @@
 #define CANVAS_W 400.0f        /* 上画面の幅 */
 #define CANVAS_H 480.0f        /* 上画面+下画面の高さ */
 #define BAR_H 40.0f            /* 下画面の操作バーの高さ */
+#define DEFAULT_ZOOM (320.0f / W0) /* 下画面幅(320px)に見切れず収まる初期倍率 */
 #define MAX_BODY (2 * 1024 * 1024)
 #define MAX_IMG_BYTES (2 * 1024 * 1024)
 #define MAX_PARALLEL_CAP 4     /* スロット配列の最大数 */
@@ -62,7 +63,7 @@ static char last_img_err[96];
 static float cpw[0x10000];
 static float baseH = 30.0f;   /* scale=1.0 の行高 */
 static float S0 = 0.53f;      /* レイアウト時の基本スケール */
-static float zoom = CANVAS_W / W0, panx, pany;
+static float zoom = DEFAULT_ZOOM, panx, pany;
 static int sel = -1;          /* 選択中のリンク */
 static int show_bar = 1;
 static int ui_dirty = 1;
@@ -500,7 +501,7 @@ static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
     struct curl_slist *hdrs = curl_slist_append(NULL, "Accept-Language: ja,en;q=0.8");
 
     curl_easy_setopt(g_curl, CURLOPT_URL, url0);
-    curl_easy_setopt(g_curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.9");
+    curl_easy_setopt(g_curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/1.0");
     curl_easy_setopt(g_curl, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(g_curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(g_curl, CURLOPT_MAXREDIRS, 8L);
@@ -774,7 +775,7 @@ static int start_image_slot(int s, int img_idx) {
     slots[s].hdrs = curl_slist_append(slots[s].hdrs, "Accept: image/webp,image/png,image/jpeg,image/gif,image/bmp,*/*;q=0.5");
 
     curl_easy_setopt(eh, CURLOPT_URL, doc.imgs[img_idx].url);
-    curl_easy_setopt(eh, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.9");
+    curl_easy_setopt(eh, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/1.0");
     curl_easy_setopt(eh, CURLOPT_HTTPHEADER, slots[s].hdrs);
     curl_easy_setopt(eh, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(eh, CURLOPT_MAXREDIRS, 8L);
@@ -883,7 +884,7 @@ static void install_doc(Doc *nd, const char *url) {
 }
 
 static void default_view(void) {
-    zoom = CANVAS_W / W0;
+    zoom = DEFAULT_ZOOM;
     panx = 0; pany = 0;
     clamp_pan();
 }
@@ -942,7 +943,7 @@ static void hist_push(const char *url) {
     }
     snprintf(hist[hcount].url, URL_MAX, "%s", url);
     hist[hcount].panx = hist[hcount].pany = 0;
-    hist[hcount].zoom = CANVAS_W / W0;
+    hist[hcount].zoom = DEFAULT_ZOOM;
     hpos = hcount;
     hcount++;
 }
@@ -985,6 +986,7 @@ static void reload_page(void) {
 static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
     SwkbdState s;
     swkbdInit(&s, SWKBD_TYPE_NORMAL, 2, (int)(sz / 4));
+    swkbdSetFeatures(&s, SWKBD_PREDICTIVE_INPUT);
     swkbdSetHintText(&s, hint);
     if (init && *init) swkbdSetInitialText(&s, init);
     out[0] = 0;
@@ -1353,11 +1355,14 @@ int main(void) {
     {
         char welcome[768];
         snprintf(welcome, sizeof welcome,
-            "<h2>3DS Browser v0.9 (%s)</h2>"
-            "<p>下画面の「URL」かXボタンでアドレスを入力します。キーワードを入れると検索します。</p>"
-            "<p>スティック / 十字キー: ページを動かす<br>L / R: 縮小 / 拡大<br>"
-            "下画面をドラッグ: ページを動かす<br>下画面をタップ: リンク・入力欄・ボタン<br>"
-            "ZL / ZR: リンクを選択、Aで開く<br>B: 戻る Y: 更新 SELECT: 操作バーの表示切替<br>下の検索ボタン: 検索エンジン切替(DDG / Yahoo / Bing / Brave / Mojeek)<br>START: 終了</p>",
+            "<h2>3DS Browser v1.0 (%s)</h2>"
+            "<p>下画面の「URL」かXボタンでアドレスを入力します（予測変換対応）。キーワードを入れると検索します。</p>"
+            "<p>スライドパッド / 下画面ドラッグ: ページを動かす<br>"
+            "十字キー / ZL・ZR: リンク・バナーを選択、Aで開く<br>"
+            "L / R: 縮小 / 拡大<br>"
+            "下画面タップ: リンク・入力欄・ボタン<br>"
+            "B: 戻る Y: 更新 SELECT: 操作バーの表示切替<br>"
+            "下の検索ボタン: 検索エンジン切替(DDG / Yahoo / Bing / Brave / Mojeek)<br>START: 終了</p>",
             is_new3ds ? "New 3DS 高画質1024px" : "Old 3DS 標準512px");
         Doc nd;
         doc_init(&nd);
@@ -1375,23 +1380,22 @@ int main(void) {
         u32 kd = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
         if (kd & KEY_START) break;
 
+        /* スライドパッドでページスクロール */
         circlePosition cp;
         hidCircleRead(&cp);
         float ax = fabsf((float)cp.dx) > 20 ? cp.dx / 156.0f : 0;
         float ay = fabsf((float)cp.dy) > 20 ? cp.dy / 156.0f : 0;
-        panx += ax * 9.0f;
-        pany -= ay * 9.0f;
-        if (kh & KEY_DLEFT) panx -= 6;
-        if (kh & KEY_DRIGHT) panx += 6;
-        if (kh & KEY_DUP) pany -= 6;
-        if (kh & KEY_DDOWN) pany += 6;
+        panx += ax * 10.0f;
+        pany -= ay * 10.0f;
+
+        /* 十字キー / ZL・ZR でリンク・バナーを順に移動 */
+        if (kd & (KEY_DDOWN | KEY_DRIGHT | KEY_ZR)) select_link(+1);
+        if (kd & (KEY_DUP | KEY_DLEFT | KEY_ZL)) select_link(-1);
 
         if (kh & KEY_L) set_zoom(zoom * 0.97f);
         if (kh & KEY_R) set_zoom(zoom * 1.03f);
 
-        if (kd & KEY_ZR) select_link(+1);
-        if (kd & KEY_ZL) select_link(-1);
-        if (kd & KEY_A) open_link(sel);
+        if ((kd & KEY_A) && sel >= 0 && sel < doc.nlinks) open_link(sel);
         if ((kd & KEY_B) && hpos > 0) go_hist(hpos - 1);
         if (kd & KEY_X) prompt_url();
         if (kd & KEY_Y) reload_page();
