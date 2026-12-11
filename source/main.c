@@ -875,11 +875,11 @@ static int start_image_slot(int s, int img_idx) {
     slots[s].hctx.ctype = slots[s].ct;
     slots[s].hctx.cts = sizeof slots[s].ct;
 
-    slots[s].hdrs = curl_slist_append(NULL, "Accept-Language: ja,en;q=0.8");
-    slots[s].hdrs = curl_slist_append(slots[s].hdrs, "Accept: image/webp,image/png,image/jpeg,image/gif,image/bmp,*/*;q=0.5");
+    slots[s].hdrs = curl_slist_append(NULL, "Accept-Language: ja,en-US;q=0.9,en;q=0.8");
+    slots[s].hdrs = curl_slist_append(slots[s].hdrs, "Accept: image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8");
 
     curl_easy_setopt(eh, CURLOPT_URL, doc.imgs[img_idx].url);
-    curl_easy_setopt(eh, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/1.1");
+    curl_easy_setopt(eh, CURLOPT_USERAGENT, "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
     curl_easy_setopt(eh, CURLOPT_HTTPHEADER, slots[s].hdrs);
     curl_easy_setopt(eh, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(eh, CURLOPT_MAXREDIRS, 8L);
@@ -888,6 +888,7 @@ static int start_image_slot(int s, int img_idx) {
     curl_easy_setopt(eh, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(eh, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(eh, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(eh, CURLOPT_SSL_ENABLE_ALPN, 0L);
     curl_easy_setopt(eh, CURLOPT_ACCEPT_ENCODING, "");
     if (cur_url[0]) curl_easy_setopt(eh, CURLOPT_REFERER, cur_url);
     curl_easy_setopt(eh, CURLOPT_WRITEFUNCTION, on_curl_body);
@@ -899,7 +900,6 @@ static int start_image_slot(int s, int img_idx) {
     ist[img_idx].st = 3;
     return 1;
 }
-
 static void pump_images(void) {
     if (!enable_images || nist <= 0) return;
 
