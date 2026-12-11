@@ -20,9 +20,10 @@
 #define BAR_H 40.0f            /* 下画面の操作バーの高さ */
 #define MAX_BODY (2 * 1024 * 1024)
 #define MAX_IMG_BYTES (1500 * 1000)
-#define MAX_TEX_SIDE 512
-#define MAX_TEX_TOTAL (10 * 1024 * 1024)
+#define MAX_TEX_SIDE 256
+#define MAX_TEX_TOTAL (14 * 1024 * 1024)
 #define MAX_IMG_PIXELS 1600000LL
+#define MAX_PARALLEL_IMGS 4    /* 同時並列ダウンロード数 */
 #define URL_MAX 1024
 #define HIST_MAX 32
 #define SOC_ALIGN      0x1000
@@ -44,8 +45,7 @@
 /* ---------- グローバル ---------- */
 static u32 *soc_buffer;
 static CURL *g_curl;
-static const char *g_referer;
-static int g_is_image;
+static CURLM *g_curlm;
 static C2D_Font font;
 static C2D_TextBuf pageBuf, uiBuf, barBuf, measBuf;
 static C3D_RenderTarget *topT, *botT;
@@ -73,23 +73,38 @@ static float page_h;
 static C2D_Text *btx;
 static unsigned char *bpar;
 static int *lfb;    /* リンクごとの最初のBox */
-static float *imgy; /* 画像ごとの縦位置(表示に近い順に読み込むため) */
+static float *imgy; /* 画像ごとの縦位置 */
 
 static struct { float y, x, lineh, gap; int has, first, align, any; } L;
 
 /* ---------- 画像 ---------- */
 typedef struct {
-    int st;               /* 0=待機 1=成功 2=失敗 */
+    int st;               /* 0=待機 1=成功 2=失敗 3=通信中 */
     int ow, oh;           /* 元画像サイズ */
     C3D_Tex tex;
     Tex3DS_SubTexture sub;
     C2D_Image im;
 } ImgSt;
 static ImgSt *ist;
-static int nist, img_next;
+static int nist;
 static size_t tex_total;
 static int need_relayout;
 static int pending_msg_done;
+
+typedef struct { Buf *out; size_t limit; } CurlWriteCtx;
+typedef struct { char *ctype; size_t cts; } CurlHdrCtx;
+
+typedef struct {
+    int active;
+    int img_idx;
+    CURL *easy;
+    struct curl_slist *hdrs;
+    Buf raw;
+    char ct[96];
+    CurlWriteCtx wctx;
+    CurlHdrCtx hctx;
+} ImgSlot;
+static ImgSlot slots[MAX_PARALLEL_IMGS];
 
 /* ---------- 履歴 ---------- */
 typedef struct { char url[URL_MAX]; float panx, pany, zoom; } Hist;
@@ -428,7 +443,7 @@ static void focus_box(int b) {
 
 /* ---------- 通信 ---------- */
 static char post_store[8192] __attribute__((aligned(4)));
-static int engine;          /* 検索エンジン番号 */
+static int engine;
 
 typedef struct { const char *name, *label, *url; } Engine;
 static const Engine engines[] = {
@@ -439,9 +454,6 @@ static const Engine engines[] = {
     {"Mojeek",       "MJK",   "https://www.mojeek.com/search?q="},
 };
 #define N_ENGINES ((int)(sizeof engines / sizeof engines[0]))
-
-typedef struct { Buf *out; size_t limit; } CurlWriteCtx;
-typedef struct { char *ctype; size_t cts; } CurlHdrCtx;
 
 static size_t on_curl_body(void *ptr, size_t size, size_t nmemb, void *userdata) {
     size_t n = size * nmemb;
@@ -482,10 +494,9 @@ static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
     CurlWriteCtx wctx = { out, limit };
     CurlHdrCtx hctx = { ctype, cts };
     struct curl_slist *hdrs = curl_slist_append(NULL, "Accept-Language: ja,en;q=0.8");
-    if (g_is_image) hdrs = curl_slist_append(hdrs, "Accept: image/webp,image/png,image/jpeg,image/gif,image/bmp,*/*;q=0.5");
 
     curl_easy_setopt(g_curl, CURLOPT_URL, url0);
-    curl_easy_setopt(g_curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.6");
+    curl_easy_setopt(g_curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.8");
     curl_easy_setopt(g_curl, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(g_curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(g_curl, CURLOPT_MAXREDIRS, 8L);
@@ -495,7 +506,6 @@ static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
     curl_easy_setopt(g_curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(g_curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(g_curl, CURLOPT_ACCEPT_ENCODING, "");
-    if (g_referer && g_referer[0]) curl_easy_setopt(g_curl, CURLOPT_REFERER, g_referer);
     curl_easy_setopt(g_curl, CURLOPT_COOKIEFILE, "");
     curl_easy_setopt(g_curl, CURLOPT_WRITEFUNCTION, on_curl_body);
     curl_easy_setopt(g_curl, CURLOPT_WRITEDATA, &wctx);
@@ -523,12 +533,22 @@ static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
     return 1;
 }
 
-/* ---------- 画像の読み込み ---------- */
+/* ---------- 画像の並列先読み・VRAM管理 ---------- */
+static void cleanup_slot(int s) {
+    if (!slots[s].active) return;
+    if (g_curlm && slots[s].easy) curl_multi_remove_handle(g_curlm, slots[s].easy);
+    if (slots[s].easy) { curl_easy_cleanup(slots[s].easy); slots[s].easy = NULL; }
+    if (slots[s].hdrs) { curl_slist_free_all(slots[s].hdrs); slots[s].hdrs = NULL; }
+    free(slots[s].raw.d);
+    memset(&slots[s], 0, sizeof slots[s]);
+}
+
 static void free_images(void) {
+    for (int s = 0; s < MAX_PARALLEL_IMGS; s++) cleanup_slot(s);
     for (int i = 0; i < nist; i++)
         if (ist[i].st == 1) C3D_TexDelete(&ist[i].tex);
     free(ist);
-    ist = NULL; nist = 0; img_next = 0; tex_total = 0;
+    ist = NULL; nist = 0; tex_total = 0;
 }
 
 static unsigned pow2_ge(unsigned v) {
@@ -573,11 +593,11 @@ static int is_webp_data(const unsigned char *d, size_t n) {
     return n >= 12 && memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0;
 }
 
-/* RGBA画像を3DSのテクスチャ形式(8x8タイル+Z字配置)に並べ替える(tex3dsと同じ配置) */
-static void swizzle_rgba(const unsigned char *px, int nw, int nh, C3D_Tex *tex) {
+/* RGBA8888 を 3DS の GPU_RGBA5551 (16bit, 8x8タイル+Z字配置) に変換 */
+static void swizzle_rgba5551(const unsigned char *px, int nw, int nh, C3D_Tex *tex) {
     unsigned tw = tex->width, th = tex->height;
-    u32 *dst = (u32 *)tex->data;
-    memset(dst, 0, (size_t)tw * th * 4);
+    u16 *dst = (u16 *)tex->data;
+    memset(dst, 0, (size_t)tw * th * 2);
     for (int y = 0; y < nh; y++) {
         unsigned r = (unsigned)y;
         for (int x = 0; x < nw; x++) {
@@ -585,75 +605,77 @@ static void swizzle_rgba(const unsigned char *px, int nw, int nh, C3D_Tex *tex) 
             unsigned xi = (unsigned)x;
             unsigned m = (xi & 1) | ((r & 1) << 1) | ((xi & 2) << 1) | ((r & 2) << 2) |
                          ((xi & 4) << 2) | ((r & 4) << 3);
+            u16 r5 = (u16)(p[0] >> 3);
+            u16 g5 = (u16)(p[1] >> 3);
+            u16 b5 = (u16)(p[2] >> 3);
+            u16 a1 = (p[3] >= 128) ? 1 : 0;
             dst[(((r >> 3) * (tw >> 3) + (xi >> 3)) << 6) + m] =
-                ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+                (u16)((r5 << 11) | (g5 << 6) | (b5 << 1) | a1);
         }
     }
 }
 
-static void load_one_image(int i) {
-    ImgSt *s = &ist[i];
-    const Img *im = &doc.imgs[i];
-    s->st = 2;
-    if (has_ext(im->url, ".svg")) {
-        snprintf(last_img_err, sizeof last_img_err, "SVG非対応");
-        return;
+/* VRAM上限に近づいたら現在画面から遠い画像のテクスチャを自動解放する */
+static void evict_far_images(void) {
+    if (tex_total <= MAX_TEX_TOTAL - (1024 * 1024)) return;
+    float cy = pany + CANVAS_H * 0.5f;
+    int far_idx = -1;
+    float far_dist = 0.0f;
+
+    for (int i = 0; i < nist; i++) {
+        if (ist[i].st != 1) continue;
+        float y = imgy && imgy[i] >= 0 ? imgy[i] * zoom : 0.0f;
+        float d = fabsf(y - cy);
+        if (d > CANVAS_H * 4.0f && d > far_dist) {
+            far_dist = d;
+            far_idx = i;
+        }
     }
+    if (far_idx >= 0) {
+        size_t freed = (size_t)ist[far_idx].tex.width * ist[far_idx].tex.height * 2;
+        C3D_TexDelete(&ist[far_idx].tex);
+        ist[far_idx].st = 0;
+        if (tex_total >= freed) tex_total -= freed;
+        else tex_total = 0;
+    }
+}
+
+static void decode_downloaded_image(int i, Buf *raw, const char *ct, long code) {
+    ImgSt *s = &ist[i];
+    s->st = 2;
+    evict_far_images();
+
     if (tex_total > MAX_TEX_TOTAL) {
         snprintf(last_img_err, sizeof last_img_err, "VRAM上限");
         return;
     }
-
-    Buf raw = {0};
-    char ct[96], fin[URL_MAX];
-    char saved[sizeof status];
-    long code = 0;
-    snprintf(saved, sizeof saved, "%s", status);
-    g_referer = cur_url;
-    g_is_image = 1;
-    int ok = fetch(im->url, NULL, MAX_IMG_BYTES, &raw, ct, sizeof ct, fin, sizeof fin, &code);
-    g_is_image = 0;
-    g_referer = NULL;
-    if (!ok) {
-        snprintf(last_img_err, sizeof last_img_err, "%.60s", status);
-        snprintf(status, sizeof status, "%s", saved);
-        free(raw.d);
-        return;
-    }
-    snprintf(status, sizeof status, "%s", saved);
-
-    if (code >= 400 || !raw.d || raw.n < 16) {
-        snprintf(last_img_err, sizeof last_img_err, "HTTP %ld (%uB)", code, (unsigned)raw.n);
-        free(raw.d);
+    if (code >= 400 || !raw->d || raw->n < 16) {
+        snprintf(last_img_err, sizeof last_img_err, "HTTP %ld (%uB)", code, (unsigned)raw->n);
         return;
     }
 
     int w = 0, h = 0, comp = 0;
     unsigned char *px = NULL;
-    int is_webp = is_webp_data((const unsigned char *)raw.d, raw.n);
+    int is_webp = is_webp_data((const unsigned char *)raw->d, raw->n);
 
     if (is_webp) {
-        if (!WebPGetInfo((const uint8_t *)raw.d, raw.n, &w, &h) ||
+        if (!WebPGetInfo((const uint8_t *)raw->d, raw->n, &w, &h) ||
             w <= 0 || h <= 0 || (long long)w * h > MAX_IMG_PIXELS) {
             snprintf(last_img_err, sizeof last_img_err, "WebP不正(%dx%d)", w, h);
-            free(raw.d);
             return;
         }
-        px = WebPDecodeRGBA((const uint8_t *)raw.d, raw.n, &w, &h);
-        free(raw.d);
+        px = WebPDecodeRGBA((const uint8_t *)raw->d, raw->n, &w, &h);
         if (!px) {
             snprintf(last_img_err, sizeof last_img_err, "WebPデコード失敗");
             return;
         }
     } else {
-        if (!stbi_info_from_memory((const unsigned char *)raw.d, (int)raw.n, &w, &h, &comp) ||
+        if (!stbi_info_from_memory((const unsigned char *)raw->d, (int)raw->n, &w, &h, &comp) ||
             w <= 0 || h <= 0 || (long long)w * h > MAX_IMG_PIXELS) {
             snprintf(last_img_err, sizeof last_img_err, "%.24s(%.24s)", stbi_failure_reason(), ct);
-            free(raw.d);
             return;
         }
-        px = stbi_load_from_memory((const unsigned char *)raw.d, (int)raw.n, &w, &h, &comp, 4);
-        free(raw.d);
+        px = stbi_load_from_memory((const unsigned char *)raw->d, (int)raw->n, &w, &h, &comp, 4);
         if (!px) {
             snprintf(last_img_err, sizeof last_img_err, "デコード失敗");
             return;
@@ -677,13 +699,13 @@ static void load_one_image(int i) {
         use = scaled;
     }
     unsigned tw = pow2_ge((unsigned)nw), th = pow2_ge((unsigned)nh);
-    if (!C3D_TexInit(&s->tex, (u16)tw, (u16)th, GPU_RGBA8)) {
+    if (!C3D_TexInit(&s->tex, (u16)tw, (u16)th, GPU_RGBA5551)) {
         snprintf(last_img_err, sizeof last_img_err, "TexInit失敗(%ux%u)", tw, th);
         free(scaled);
         if (is_webp) WebPFree(px); else stbi_image_free(px);
         return;
     }
-    swizzle_rgba(use, nw, nh, &s->tex);
+    swizzle_rgba5551(use, nw, nh, &s->tex);
     free(scaled);
     if (is_webp) WebPFree(px); else stbi_image_free(px);
 
@@ -700,42 +722,138 @@ static void load_one_image(int i) {
     s->im.subtex = &s->sub;
     s->ow = w; s->oh = h;
     s->st = 1;
-    tex_total += (size_t)tw * th * 4;
+    tex_total += (size_t)tw * th * 2;
 }
 
-static void draw_frame(void);
+/* 現在位置と下方向3.5画面分までの優先順位で次の未読込画像を選ぶ */
+static int pick_next_prefetch_image(void) {
+    float view_top = pany - CANVAS_H * 0.5f;
+    float view_bot = pany + CANVAS_H * 3.5f;
+    int best = -1;
+    float best_score = 0.0f;
+
+    for (int i = 0; i < nist; i++) {
+        if (ist[i].st != 0) continue;
+        if (has_ext(doc.imgs[i].url, ".svg")) {
+            ist[i].st = 2;
+            continue;
+        }
+        float y = imgy && imgy[i] >= 0 ? imgy[i] * zoom : 0.0f;
+        if (y < view_top || y > view_bot) continue;
+
+        float score = (y >= pany && y <= pany + CANVAS_H) ? (y - pany) : (CANVAS_H + fabsf(y - pany));
+        if (best < 0 || score < best_score) {
+            best = i;
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+static int start_image_slot(int s, int img_idx) {
+    if (!g_curlm) g_curlm = curl_multi_init();
+    if (!g_curlm) return 0;
+
+    CURL *eh = curl_easy_init();
+    if (!eh) return 0;
+
+    memset(&slots[s], 0, sizeof slots[s]);
+    slots[s].active = 1;
+    slots[s].img_idx = img_idx;
+    slots[s].easy = eh;
+    slots[s].wctx.out = &slots[s].raw;
+    slots[s].wctx.limit = MAX_IMG_BYTES;
+    slots[s].hctx.ctype = slots[s].ct;
+    slots[s].hctx.cts = sizeof slots[s].ct;
+
+    slots[s].hdrs = curl_slist_append(NULL, "Accept-Language: ja,en;q=0.8");
+    slots[s].hdrs = curl_slist_append(slots[s].hdrs, "Accept: image/webp,image/png,image/jpeg,image/gif,image/bmp,*/*;q=0.5");
+
+    curl_easy_setopt(eh, CURLOPT_URL, doc.imgs[img_idx].url);
+    curl_easy_setopt(eh, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.8");
+    curl_easy_setopt(eh, CURLOPT_HTTPHEADER, slots[s].hdrs);
+    curl_easy_setopt(eh, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(eh, CURLOPT_MAXREDIRS, 8L);
+    curl_easy_setopt(eh, CURLOPT_TIMEOUT, 20L);
+    curl_easy_setopt(eh, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(eh, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(eh, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(eh, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(eh, CURLOPT_ACCEPT_ENCODING, "");
+    if (cur_url[0]) curl_easy_setopt(eh, CURLOPT_REFERER, cur_url);
+    curl_easy_setopt(eh, CURLOPT_WRITEFUNCTION, on_curl_body);
+    curl_easy_setopt(eh, CURLOPT_WRITEDATA, &slots[s].wctx);
+    curl_easy_setopt(eh, CURLOPT_HEADERFUNCTION, on_curl_header);
+    curl_easy_setopt(eh, CURLOPT_HEADERDATA, &slots[s].hctx);
+
+    curl_multi_add_handle(g_curlm, eh);
+    ist[img_idx].st = 3;
+    return 1;
+}
 
 static void pump_images(void) {
-    float cy = pany + CANVAS_H / 2;
-    int best = -1;
-    float bestd = 0;
-    int done = 0, failed = 0;
+    if (nist <= 0) return;
+    evict_far_images();
+
+    int active_cnt = 0;
+    for (int s = 0; s < MAX_PARALLEL_IMGS; s++) {
+        if (!slots[s].active) {
+            int next = pick_next_prefetch_image();
+            if (next >= 0) start_image_slot(s, next);
+        }
+        if (slots[s].active) active_cnt++;
+    }
+
+    if (active_cnt > 0 && g_curlm) {
+        int running = 0;
+        curl_multi_perform(g_curlm, &running);
+
+        CURLMsg *msg;
+        int msgs_left = 0;
+        while ((msg = curl_multi_info_read(g_curlm, &msgs_left))) {
+            if (msg->msg != CURLMSG_DONE) continue;
+            CURL *eh = msg->easy_handle;
+            int s = -1;
+            for (int k = 0; k < MAX_PARALLEL_IMGS; k++) {
+                if (slots[k].active && slots[k].easy == eh) { s = k; break; }
+            }
+            if (s < 0) continue;
+
+            int idx = slots[s].img_idx;
+            long code = 0;
+            curl_easy_getinfo(eh, CURLINFO_RESPONSE_CODE, &code);
+            CURLcode res = msg->data.result;
+
+            if (res == CURLE_OK || (res == CURLE_WRITE_ERROR && slots[s].raw.n >= MAX_IMG_BYTES)) {
+                decode_downloaded_image(idx, &slots[s].raw, slots[s].ct, code);
+            } else {
+                ist[idx].st = 2;
+                snprintf(last_img_err, sizeof last_img_err, "curl(%d)", (int)res);
+            }
+            cleanup_slot(s);
+            need_relayout = 1;
+        }
+    }
+
+    int done = 0, failed = 0, inflight = 0;
     for (int i = 0; i < nist; i++) {
         if (ist[i].st == 1) done++;
         else if (ist[i].st == 2) failed++;
-        else {
-            float y = imgy && imgy[i] >= 0 ? imgy[i] * zoom : 0;
-            float d = fabsf(y - cy);
-            if (best < 0 || d < bestd) { best = i; bestd = d; }
-        }
+        else if (ist[i].st == 3) inflight++;
     }
-    if (best < 0 || bestd > CANVAS_H * 1.5f) {
-        if (nist > 0 && !pending_msg_done) {
-            pending_msg_done = 1;
-            if (done == 0 && failed > 0 && last_img_err[0])
-                snprintf(status, sizeof status, "画像0/%d失敗(%s)", failed, last_img_err);
-            else
-                snprintf(status, sizeof status, "画像 %d枚表示 / %d枚失敗(全%d枚)", done, failed, nist);
-            ui_dirty = 1;
-        }
-        return;
+
+    if (inflight > 0) {
+        pending_msg_done = 0;
+        snprintf(status, sizeof status, "画像先読み中 %d/%d (並列%d)", done + failed, nist, inflight);
+        ui_dirty = 1;
+    } else if (!pending_msg_done) {
+        pending_msg_done = 1;
+        if (done == 0 && failed > 0 && last_img_err[0])
+            snprintf(status, sizeof status, "画像0/%d失敗(%s)", failed, last_img_err);
+        else
+            snprintf(status, sizeof status, "画像 %d枚表示 / %d枚失敗(全%d枚)", done, failed, nist);
+        ui_dirty = 1;
     }
-    pending_msg_done = 0;
-    snprintf(status, sizeof status, "画像を読み込み中 %d/%d", done + failed + 1, nist);
-    ui_dirty = 1;
-    draw_frame();
-    load_one_image(best);
-    need_relayout = 1;
 }
 
 /* ---------- ページ読み込み ---------- */
@@ -765,6 +883,8 @@ static void default_view(void) {
     panx = 0; pany = 0;
     clamp_pan();
 }
+
+static void draw_frame(void);
 
 static int load_page(const char *url, const char *post, int keep_view) {
     snprintf(status, sizeof status, "読み込み中...");
@@ -1182,6 +1302,7 @@ static void do_action(int id) {
 
 /* ---------- メイン ---------- */
 int main(void) {
+    osSetSpeedupEnable(true); /* New 3DSでCPUを804MHzに高速化(旧3DSでは無視) */
     gfxInitDefault();
     cfguInit();
     C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
@@ -1216,7 +1337,7 @@ int main(void) {
         Doc nd;
         doc_init(&nd);
         doc_parse(&nd,
-            "<h2>3DS Browser v0.6</h2>"
+            "<h2>3DS Browser v0.8</h2>"
             "<p>下画面の「URL」かXボタンでアドレスを入力します。キーワードを入れると検索します。</p>"
             "<p>スティック / 十字キー: ページを動かす<br>L / R: 縮小 / 拡大<br>"
             "下画面をドラッグ: ページを動かす<br>下画面をタップ: リンク・入力欄・ボタン<br>"
@@ -1235,7 +1356,6 @@ int main(void) {
         u32 kd = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
         if (kd & KEY_START) break;
 
-        /* 移動: スティック(アナログ)と十字キー */
         circlePosition cp;
         hidCircleRead(&cp);
         float ax = fabsf((float)cp.dx) > 20 ? cp.dx / 156.0f : 0;
@@ -1247,7 +1367,6 @@ int main(void) {
         if (kh & KEY_DUP) pany -= 6;
         if (kh & KEY_DDOWN) pany += 6;
 
-        /* ズーム */
         if (kh & KEY_L) set_zoom(zoom * 0.97f);
         if (kh & KEY_R) set_zoom(zoom * 1.03f);
 
@@ -1259,7 +1378,6 @@ int main(void) {
         if (kd & KEY_Y) reload_page();
         if (kd & KEY_SELECT) show_bar = !show_bar;
 
-        /* タッチ */
         if (kd & KEY_TOUCH) {
             touchPosition tp;
             hidTouchRead(&tp);
@@ -1303,6 +1421,7 @@ int main(void) {
     C2D_TextBufDelete(barBuf);
     C2D_TextBufDelete(measBuf);
     if (font) C2D_FontFree(font);
+    if (g_curlm) curl_multi_cleanup(g_curlm);
     if (g_curl) curl_easy_cleanup(g_curl);
     if (http_ok) {
         curl_global_cleanup();
