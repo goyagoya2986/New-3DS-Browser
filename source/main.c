@@ -7,6 +7,7 @@
 #include <strings.h>
 #include <ctype.h>
 #include <malloc.h>
+#include <sys/stat.h>
 #include <curl/curl.h>
 #include <webp/decode.h>
 #define STBI_NO_STDIO
@@ -14,18 +15,24 @@
 #include "html.h"
 #include "charset.h"
 
-#define W0 440.0f              /* レイアウト幅(ページの論理ピクセル) */
-#define CANVAS_W 400.0f        /* 上画面の幅 */
-#define CANVAS_H 480.0f        /* 上画面+下画面の高さ */
-#define BAR_H 40.0f            /* 下画面の操作バーの高さ */
-#define DEFAULT_ZOOM (320.0f / W0) /* 下画面幅(320px)に見切れず収まる初期倍率 */
+#define W0 440.0f
+#define CANVAS_W 400.0f
+#define CANVAS_H 480.0f
+#define BAR_H 40.0f
+#define DEFAULT_ZOOM (320.0f / W0)
 #define MAX_BODY (2 * 1024 * 1024)
 #define MAX_IMG_BYTES (2 * 1024 * 1024)
-#define MAX_PARALLEL_CAP 4     /* スロット配列の最大数 */
+#define MAX_PARALLEL_CAP 4
 #define URL_MAX 1024
+#define TITLE_MAX 128
 #define HIST_MAX 32
+#define SAVED_HIST_MAX 100
+#define MAX_TABS 4
 #define SOC_ALIGN      0x1000
 #define SOC_BUFFERSIZE 0x100000
+
+#define DATA_DIR  "sdmc:/3ds/3dsbrowser"
+#define HIST_FILE "sdmc:/3ds/3dsbrowser/history.txt"
 
 #define COL_BG    C2D_Color32(255, 255, 255, 255)
 #define COL_TEXT  C2D_Color32(20, 20, 20, 255)
@@ -39,6 +46,7 @@
 #define COL_TB    C2D_Color32(55, 70, 110, 255)
 #define COL_TBP   C2D_Color32(30, 40, 75, 255)
 #define COL_TBTX  C2D_Color32(255, 255, 255, 255)
+#define COL_DANGER C2D_Color32(185, 50, 50, 255)
 
 /* ---------- 機種別ハードウェア上限設定 ---------- */
 static bool is_new3ds = false;
@@ -46,13 +54,14 @@ static int max_tex_side = 512;
 static size_t max_tex_total = 9 * 1024 * 1024;
 static long long max_img_pixels = 2000000LL;
 static int max_parallel_imgs = 2;
+static int enable_images = 1;
 
 /* ---------- グローバル ---------- */
 static u32 *soc_buffer;
 static CURL *g_curl;
 static CURLM *g_curlm;
 static C2D_Font font;
-static C2D_TextBuf pageBuf, uiBuf, barBuf, measBuf;
+static C2D_TextBuf pageBuf, uiBuf, barBuf, measBuf, menuBuf;
 static C3D_RenderTarget *topT, *botT;
 
 static Doc doc;
@@ -61,12 +70,33 @@ static char status[160];
 static char last_img_err[96];
 
 static float cpw[0x10000];
-static float baseH = 30.0f;   /* scale=1.0 の行高 */
-static float S0 = 0.53f;      /* レイアウト時の基本スケール */
+static float baseH = 30.0f;
+static float S0 = 0.53f;
 static float zoom = DEFAULT_ZOOM, panx, pany;
-static int sel = -1;          /* 選択中のリンク */
+static int sel = -1;
 static int show_bar = 1;
 static int ui_dirty = 1;
+
+/* ---------- メニュー・タブ・永続履歴 ---------- */
+enum { MENU_NONE = 0, MENU_MAIN = 1, MENU_TABS = 2, MENU_HIST = 3, MENU_SETTINGS = 4 };
+static int menu_mode = MENU_NONE;
+static int hist_scroll = 0;
+
+typedef struct {
+    int used;
+    char url[URL_MAX];
+    char title[TITLE_MAX];
+    float panx, pany, zoom;
+} Tab;
+static Tab tabs[MAX_TABS];
+static int cur_tab = 0;
+
+typedef struct {
+    char url[URL_MAX];
+    char title[TITLE_MAX];
+} SavedHistItem;
+static SavedHistItem saved_hist[SAVED_HIST_MAX];
+static int n_saved_hist = 0;
 
 /* ---------- レイアウト結果 ---------- */
 enum { BK_TEXT, BK_IMG, BK_INPUT };
@@ -77,15 +107,15 @@ static LLine *lls;  static int nll, llcap;
 static float page_h;
 static C2D_Text *btx;
 static unsigned char *bpar;
-static int *lfb;    /* リンクごとの最初のBox */
-static float *imgy; /* 画像ごとの縦位置 */
+static int *lfb;
+static float *imgy;
 
 static struct { float y, x, lineh, gap; int has, first, align, any; } L;
 
 /* ---------- 画像 ---------- */
 typedef struct {
-    int st;               /* 0=待機 1=成功 2=失敗 3=通信中 */
-    int ow, oh;           /* 元画像サイズ */
+    int st;
+    int ow, oh;
     C3D_Tex tex;
     Tex3DS_SubTexture sub;
     C2D_Image im;
@@ -111,7 +141,7 @@ typedef struct {
 } ImgSlot;
 static ImgSlot slots[MAX_PARALLEL_CAP];
 
-/* ---------- 履歴 ---------- */
+/* ---------- セッション内戻る/進む履歴 ---------- */
 typedef struct { char url[URL_MAX]; float panx, pany, zoom; } Hist;
 static Hist hist[HIST_MAX];
 static int hcount, hpos = -1;
@@ -161,6 +191,84 @@ static float text_w(const char *s, int len, float sz) {
         i += l;
     }
     return w;
+}
+
+/* ---------- 永続履歴ファイル管理 (SDカード) ---------- */
+static void ensure_data_dir(void) {
+    mkdir("sdmc:/3ds", 0777);
+    mkdir(DATA_DIR, 0777);
+}
+
+static void save_history_file(void) {
+    ensure_data_dir();
+    FILE *fp = fopen(HIST_FILE, "w");
+    if (!fp) return;
+    for (int i = 0; i < n_saved_hist; i++) {
+        fprintf(fp, "%s\t%s\n", saved_hist[i].title, saved_hist[i].url);
+    }
+    fclose(fp);
+}
+
+static void load_history_file(void) {
+    ensure_data_dir();
+    n_saved_hist = 0;
+    FILE *fp = fopen(HIST_FILE, "r");
+    if (!fp) {
+        /* フォルダと空ファイルを初回生成 */
+        fp = fopen(HIST_FILE, "w");
+        if (fp) fclose(fp);
+        return;
+    }
+    char line[URL_MAX + TITLE_MAX + 8];
+    while (fgets(line, sizeof line, fp) && n_saved_hist < SAVED_HIST_MAX) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
+        char *tab = strchr(line, '\t');
+        if (!tab) continue;
+        *tab = 0;
+        const char *t = line;
+        const char *u = tab + 1;
+        if (!u[0]) continue;
+        snprintf(saved_hist[n_saved_hist].title, TITLE_MAX, "%s", t[0] ? t : u);
+        snprintf(saved_hist[n_saved_hist].url, URL_MAX, "%s", u);
+        n_saved_hist++;
+    }
+    fclose(fp);
+}
+
+static void record_saved_history(const char *url, const char *title) {
+    if (!url || !url[0] || strncmp(url, "http://localhost", 16) == 0) return;
+
+    char clean_title[TITLE_MAX];
+    snprintf(clean_title, sizeof clean_title, "%s", (title && title[0]) ? title : url);
+    for (char *p = clean_title; *p; p++) {
+        if (*p == '\t' || *p == '\r' || *p == '\n') *p = ' ';
+    }
+
+    /* 既存重複があれば先頭に移動 */
+    int found = -1;
+    for (int i = 0; i < n_saved_hist; i++) {
+        if (strcmp(saved_hist[i].url, url) == 0) { found = i; break; }
+    }
+    if (found >= 0) {
+        memmove(&saved_hist[1], &saved_hist[0], (size_t)found * sizeof(SavedHistItem));
+    } else {
+        int move_cnt = n_saved_hist < SAVED_HIST_MAX ? n_saved_hist : SAVED_HIST_MAX - 1;
+        if (move_cnt > 0)
+            memmove(&saved_hist[1], &saved_hist[0], (size_t)move_cnt * sizeof(SavedHistItem));
+        if (n_saved_hist < SAVED_HIST_MAX) n_saved_hist++;
+    }
+    snprintf(saved_hist[0].url, URL_MAX, "%s", url);
+    snprintf(saved_hist[0].title, TITLE_MAX, "%s", clean_title);
+    save_history_file();
+}
+
+static void clear_saved_history(void) {
+    n_saved_hist = 0;
+    hist_scroll = 0;
+    save_history_file();
+    snprintf(status, sizeof status, "履歴をすべて削除しました");
+    ui_dirty = 1;
 }
 
 /* ---------- レイアウト ---------- */
@@ -280,7 +388,7 @@ static void img_size(int ii, float *dw, float *dh) {
 static void place_img(int idx) {
     const Item *it = &doc.items[idx];
     int ii = it->a;
-    if (ist[ii].st == 2) {   /* 失敗: altテキストを代わりに表示 */
+    if (!enable_images || ist[ii].st == 2) {
         if (doc.imgs[ii].alt_len > 0) place_text(idx, doc.imgs[ii].alt_off, doc.imgs[ii].alt_len);
         return;
     }
@@ -360,7 +468,6 @@ static void layout(void) {
     C2D_TextBufClear(pageBuf);
 }
 
-/* 表示位置を保ったまま再レイアウト */
 static void relayout_keep(void) {
     int aitem = -1;
     float adel = 0;
@@ -501,7 +608,7 @@ static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
     struct curl_slist *hdrs = curl_slist_append(NULL, "Accept-Language: ja,en;q=0.8");
 
     curl_easy_setopt(g_curl, CURLOPT_URL, url0);
-    curl_easy_setopt(g_curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/1.0");
+    curl_easy_setopt(g_curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/1.1");
     curl_easy_setopt(g_curl, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(g_curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(g_curl, CURLOPT_MAXREDIRS, 8L);
@@ -562,7 +669,6 @@ static unsigned pow2_ge(unsigned v) {
     return p;
 }
 
-/* 面積平均で縮小(RGBA) */
 static unsigned char *downscale(const unsigned char *src, int w, int h, int nw, int nh) {
     unsigned char *dst = malloc((size_t)nw * nh * 4);
     if (!dst) return NULL;
@@ -598,7 +704,6 @@ static int is_webp_data(const unsigned char *d, size_t n) {
     return n >= 12 && memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0;
 }
 
-/* RGBA8888 を 3DS の GPU_RGBA5551 (16bit, 8x8タイル+Z字配置) に変換 */
 static void swizzle_rgba5551(const unsigned char *px, int nw, int nh, C3D_Tex *tex) {
     unsigned tw = tex->width, th = tex->height;
     u16 *dst = (u16 *)tex->data;
@@ -620,7 +725,6 @@ static void swizzle_rgba5551(const unsigned char *px, int nw, int nh, C3D_Tex *t
     }
 }
 
-/* メモリ確保前に、現在画面から離れた画像のテクスチャを解放して空きを作る */
 static void evict_far_images(size_t need_bytes) {
     float cy = pany + CANVAS_H * 0.5f;
     while (tex_total + need_bytes > max_tex_total) {
@@ -730,8 +834,8 @@ static void decode_downloaded_image(int i, Buf *raw, const char *ct, long code) 
     tex_total += need_bytes;
 }
 
-/* 現在位置と下方向2.5画面分までの優先順位で次の未読込画像を選ぶ */
 static int pick_next_prefetch_image(void) {
+    if (!enable_images) return -1;
     float view_top = pany - CANVAS_H * 0.5f;
     float view_bot = pany + CANVAS_H * 2.5f;
     int best = -1;
@@ -775,7 +879,7 @@ static int start_image_slot(int s, int img_idx) {
     slots[s].hdrs = curl_slist_append(slots[s].hdrs, "Accept: image/webp,image/png,image/jpeg,image/gif,image/bmp,*/*;q=0.5");
 
     curl_easy_setopt(eh, CURLOPT_URL, doc.imgs[img_idx].url);
-    curl_easy_setopt(eh, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/1.0");
+    curl_easy_setopt(eh, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/1.1");
     curl_easy_setopt(eh, CURLOPT_HTTPHEADER, slots[s].hdrs);
     curl_easy_setopt(eh, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(eh, CURLOPT_MAXREDIRS, 8L);
@@ -797,7 +901,7 @@ static int start_image_slot(int s, int img_idx) {
 }
 
 static void pump_images(void) {
-    if (nist <= 0) return;
+    if (!enable_images || nist <= 0) return;
 
     int active_cnt = 0;
     for (int s = 0; s < max_parallel_imgs; s++) {
@@ -848,8 +952,8 @@ static void pump_images(void) {
 
     if (inflight > 0) {
         pending_msg_done = 0;
-        snprintf(status, sizeof status, "[%s] 先読み %d/%d (並列%d)",
-                 is_new3ds ? "N3DS" : "O3DS", done + failed, nist, inflight);
+        snprintf(status, sizeof status, "[T%d/%s] 先読み %d/%d",
+                 cur_tab + 1, is_new3ds ? "N3DS" : "O3DS", done + failed, nist);
         ui_dirty = 1;
     } else if (!pending_msg_done) {
         pending_msg_done = 1;
@@ -861,12 +965,21 @@ static void pump_images(void) {
     }
 }
 
-/* ---------- ページ読み込み ---------- */
+/* ---------- ページ・タブ管理 ---------- */
 static int has_ci(const char *h, const char *n) {
     size_t l = strlen(n);
     for (; *h; h++)
         if (strncasecmp(h, n, l) == 0) return 1;
     return 0;
+}
+
+static void sync_cur_tab_state(void) {
+    tabs[cur_tab].used = 1;
+    snprintf(tabs[cur_tab].url, URL_MAX, "%s", cur_url);
+    snprintf(tabs[cur_tab].title, TITLE_MAX, "%s", doc.title[0] ? doc.title : (cur_url[0] ? cur_url : "新しいタブ"));
+    tabs[cur_tab].panx = panx;
+    tabs[cur_tab].pany = pany;
+    tabs[cur_tab].zoom = zoom;
 }
 
 static void install_doc(Doc *nd, const char *url) {
@@ -880,7 +993,28 @@ static void install_doc(Doc *nd, const char *url) {
     ist = calloc((size_t)(nist ? nist : 1), sizeof(ImgSt));
     sel = -1;
     layout();
+    sync_cur_tab_state();
     ui_dirty = 1;
+}
+
+static void show_welcome_page(void) {
+    char welcome[820];
+    snprintf(welcome, sizeof welcome,
+        "<h2>3DS Browser v1.1 (%s)</h2>"
+        "<p><b>新機能:</b> 下画面の上端から下スワイプでURL入力窓が開きます。右下の「≡」からタブ切替・SDカード履歴・設定を開けます。</p>"
+        "<p>スライドパッド / 下画面ドラッグ: スクロール<br>"
+        "十字キー / ZL・ZR: リンク選択、Aで開く<br>"
+        "L / R: 縮小 / 拡大 | X: URL入力 | B: 戻る | Y: 更新<br>"
+        "履歴保存先: <code>sdmc:/3ds/3dsbrowser/history.txt</code></p>",
+        is_new3ds ? "New 3DS 高画質1024px" : "Old 3DS 標準512px");
+    Doc nd;
+    doc_init(&nd);
+    doc_parse(&nd, welcome, "http://localhost/");
+    install_doc(&nd, "");
+    zoom = DEFAULT_ZOOM;
+    panx = 0; pany = 0;
+    clamp_pan();
+    sync_cur_tab_state();
 }
 
 static void default_view(void) {
@@ -930,6 +1064,8 @@ static int load_page(const char *url, const char *post, int keep_view) {
     install_doc(&nd, fin);
     if (!keep_view) default_view();
     clamp_pan();
+    sync_cur_tab_state();
+    record_saved_history(fin, doc.title);
     snprintf(status, sizeof status, "%s", doc.title[0] ? doc.title : fin);
     ui_dirty = 1;
     return 1;
@@ -950,6 +1086,7 @@ static void hist_push(const char *url) {
 
 static void save_view(void) {
     if (hpos >= 0) { hist[hpos].panx = panx; hist[hpos].pany = pany; hist[hpos].zoom = zoom; }
+    sync_cur_tab_state();
 }
 
 static int navigate(const char *url, const char *post) {
@@ -961,6 +1098,73 @@ static int navigate(const char *url, const char *post) {
     if (!load_page(u, post ? pb : NULL, 0)) return 0;
     hist_push(cur_url);
     return 1;
+}
+
+static void switch_tab(int idx) {
+    if (idx < 0 || idx >= MAX_TABS || idx == cur_tab) return;
+    sync_cur_tab_state();
+    cur_tab = idx;
+    hcount = 0; hpos = -1;
+    if (!tabs[cur_tab].used || !tabs[cur_tab].url[0]) {
+        tabs[cur_tab].used = 1;
+        show_welcome_page();
+    } else {
+        float saved_px = tabs[cur_tab].panx;
+        float saved_py = tabs[cur_tab].pany;
+        float saved_zm = tabs[cur_tab].zoom > 0.1f ? tabs[cur_tab].zoom : DEFAULT_ZOOM;
+        char u[URL_MAX];
+        snprintf(u, sizeof u, "%s", tabs[cur_tab].url);
+        if (load_page(u, NULL, 1)) {
+            zoom = saved_zm; panx = saved_px; pany = saved_py;
+            clamp_pan();
+            hist_push(cur_url);
+        }
+    }
+}
+
+static void new_tab(void) {
+    for (int i = 0; i < MAX_TABS; i++) {
+        if (!tabs[i].used) {
+            sync_cur_tab_state();
+            memset(&tabs[i], 0, sizeof tabs[i]);
+            tabs[i].used = 1;
+            tabs[i].zoom = DEFAULT_ZOOM;
+            cur_tab = i;
+            hcount = 0; hpos = -1;
+            show_welcome_page();
+            return;
+        }
+    }
+    snprintf(status, sizeof status, "タブは最大%d個までです", MAX_TABS);
+    ui_dirty = 1;
+}
+
+static void close_tab(int idx) {
+    int used_cnt = 0;
+    for (int i = 0; i < MAX_TABS; i++) if (tabs[i].used) used_cnt++;
+    if (used_cnt <= 1) {
+        memset(&tabs[idx], 0, sizeof tabs[idx]);
+        tabs[idx].used = 1;
+        cur_tab = idx;
+        show_welcome_page();
+        return;
+    }
+    memset(&tabs[idx], 0, sizeof tabs[idx]);
+    if (idx == cur_tab) {
+        for (int i = 0; i < MAX_TABS; i++) {
+            if (tabs[i].used) {
+                cur_tab = i;
+                if (tabs[i].url[0]) {
+                    char u[URL_MAX];
+                    snprintf(u, sizeof u, "%s", tabs[i].url);
+                    load_page(u, NULL, 0);
+                } else {
+                    show_welcome_page();
+                }
+                break;
+            }
+        }
+    }
 }
 
 static void go_hist(int target) {
@@ -1023,7 +1227,7 @@ static void go_input(const char *in) {
 
 static void prompt_url(void) {
     char buf[512];
-    if (ask_text(buf, sizeof buf, "", "URL または 検索ワード")) go_input(buf);
+    if (ask_text(buf, sizeof buf, cur_url[0] ? cur_url : "", "URL または 検索ワード")) go_input(buf);
 }
 
 static void submit_form(int form, int submit_input) {
@@ -1194,13 +1398,11 @@ static void draw_page(int bottom) {
     }
 }
 
-/* ---------- 操作バー ---------- */
-enum { B_BACK, B_FWD, B_RELOAD, B_URL, B_ENGINE, B_ZOUT, B_ZIN, B_COUNT };
+/* ---------- 操作バー & ハンバーガーメニュー ---------- */
+enum { B_BACK, B_FWD, B_RELOAD, B_URL, B_ZOUT, B_ZIN, B_MENU, B_COUNT };
 typedef struct { float x, y, w, h; C2D_Text t; float tw, th; } Btn;
 static Btn btns[B_COUNT];
-static const char *blabels[B_COUNT] = {"戻る", "進む", "更新", "URL", "DDG", "－", "＋"};
-static C2D_Text tEng[N_ENGINES];
-static float tEngW[N_ENGINES];
+static const char *blabels[B_COUNT] = {"戻る", "進む", "更新", "URL", "－", "＋", "≡"};
 static C2D_Text tBar;
 static int pressed = -1;
 
@@ -1244,12 +1446,6 @@ static void init_ui(void) {
         C2D_TextOptimize(&btns[i].t);
         C2D_TextGetDimensions(&btns[i].t, 0.5f, 0.5f, &btns[i].tw, &btns[i].th);
     }
-    for (int e = 0; e < N_ENGINES; e++) {
-        float h2;
-        parse_line(&tEng[e], uiBuf, engines[e].label);
-        C2D_TextOptimize(&tEng[e]);
-        C2D_TextGetDimensions(&tEng[e], 0.42f, 0.42f, &tEngW[e], &h2);
-    }
 }
 
 static int hit_button(int px, int py) {
@@ -1260,6 +1456,187 @@ static int hit_button(int px, int py) {
     return -1;
 }
 
+static void draw_menu_text(const char *str, float x, float y, float scale, u32 color) {
+    C2D_Text t;
+    if (parse_line(&t, menuBuf, str)) {
+        C2D_TextOptimize(&t);
+        C2D_DrawText(&t, C2D_WithColor, x, y, 0.0f, scale, scale, color);
+    }
+}
+
+static void draw_menu_btn(float x, float y, float w, float h, const char *label, u32 bg) {
+    C2D_DrawRectSolid(x, y, 0.0f, w, h, bg);
+    C2D_Text t;
+    if (parse_line(&t, menuBuf, label)) {
+        C2D_TextOptimize(&t);
+        float tw = 0, th = 0;
+        C2D_TextGetDimensions(&t, 0.45f, 0.45f, &tw, &th);
+        C2D_DrawText(&t, C2D_WithColor, x + (w - tw) / 2, y + (h - th) / 2, 0.0f, 0.45f, 0.45f, COL_TBTX);
+    }
+}
+
+/* ハンバーガーメニューのオーバーレイ描画 */
+static void draw_menu_overlay(void) {
+    if (menu_mode == MENU_NONE) return;
+    C2D_TextBufClear(menuBuf);
+
+    /* 背景パネル */
+    C2D_DrawRectSolid(10.0f, 8.0f, 0.0f, 300.0f, 186.0f, C2D_Color32(248, 250, 254, 252));
+    C2D_DrawRectSolid(10.0f, 8.0f, 0.0f, 300.0f, 24.0f, COL_TB);
+    C2D_DrawRectSolid(10.0f, 8.0f, 0.0f, 300.0f, 1.0f, COL_BORD);
+    C2D_DrawRectSolid(10.0f, 193.0f, 0.0f, 300.0f, 1.0f, COL_BORD);
+    C2D_DrawRectSolid(10.0f, 8.0f, 0.0f, 1.0f, 186.0f, COL_BORD);
+    C2D_DrawRectSolid(309.0f, 8.0f, 0.0f, 1.0f, 186.0f, COL_BORD);
+
+    const char *header = "メニュー";
+    if (menu_mode == MENU_TABS) header = "タブ管理 (最大4つ)";
+    else if (menu_mode == MENU_HIST) header = "履歴 (SDカード保存)";
+    else if (menu_mode == MENU_SETTINGS) header = "設定";
+    draw_menu_text(header, 18.0f, 12.0f, 0.48f, COL_TBTX);
+    draw_menu_btn(274.0f, 10.0f, 32.0f, 20.0f, "×", COL_DANGER);
+
+    if (menu_mode == MENU_MAIN) {
+        draw_menu_btn(24.0f, 44.0f, 272.0f, 32.0f, "タブ一覧 / 新規タブ", COL_TB);
+        char hlabel[64];
+        snprintf(hlabel, sizeof hlabel, "履歴を見る (%d件)", n_saved_hist);
+        draw_menu_btn(24.0f, 84.0f, 272.0f, 32.0f, hlabel, COL_TB);
+        draw_menu_btn(24.0f, 124.0f, 272.0f, 32.0f, "設定 (検索エンジン・画像表示)", COL_TB);
+        draw_menu_text("ヒント: 下画面の上端から下スワイプでURL入力", 24.0f, 168.0f, 0.38f, COL_TEXT);
+    } else if (menu_mode == MENU_TABS) {
+        for (int i = 0; i < MAX_TABS; i++) {
+            float y = 38.0f + i * 30.0f;
+            u32 row_bg = (i == cur_tab) ? C2D_Color32(215, 228, 255, 255) : C2D_Color32(236, 239, 246, 255);
+            C2D_DrawRectSolid(18.0f, y, 0.0f, 246.0f, 25.0f, row_bg);
+            char lbl[64], short_t[44];
+            if (tabs[i].used) {
+                shorten(short_t, sizeof short_t, tabs[i].title, 26);
+                snprintf(lbl, sizeof lbl, "%s%d: %s", (i == cur_tab) ? "●" : "  ", i + 1, short_t);
+            } else {
+                snprintf(lbl, sizeof lbl, "  %d: (空きタブ - タップで新規)", i + 1);
+            }
+            draw_menu_text(lbl, 22.0f, y + 5.0f, 0.42f, COL_TEXT);
+            if (tabs[i].used) {
+                draw_menu_btn(268.0f, y, 34.0f, 25.0f, "消", COL_DANGER);
+            }
+        }
+        draw_menu_btn(18.0f, 162.0f, 136.0f, 24.0f, "+ 新規タブ", COL_TB);
+        draw_menu_btn(166.0f, 162.0f, 136.0f, 24.0f, "戻る", COL_BORD);
+    } else if (menu_mode == MENU_HIST) {
+        if (n_saved_hist == 0) {
+            draw_menu_text("保存された履歴はありません", 24.0f, 70.0f, 0.46f, COL_TEXT);
+        } else {
+            for (int r = 0; r < 4; r++) {
+                int idx = hist_scroll + r;
+                if (idx >= n_saved_hist) break;
+                float y = 38.0f + r * 30.0f;
+                C2D_DrawRectSolid(18.0f, y, 0.0f, 284.0f, 26.0f, C2D_Color32(236, 239, 246, 255));
+                char stitle[56];
+                shorten(stitle, sizeof stitle, saved_hist[idx].title, 34);
+                draw_menu_text(stitle, 22.0f, y + 6.0f, 0.42f, COL_LINK);
+            }
+        }
+        draw_menu_btn(18.0f, 162.0f, 64.0f, 24.0f, "前へ", COL_TB);
+        draw_menu_btn(88.0f, 162.0f, 64.0f, 24.0f, "次へ", COL_TB);
+        draw_menu_btn(162.0f, 162.0f, 84.0f, 24.0f, "履歴全削除", COL_DANGER);
+        draw_menu_btn(252.0f, 162.0f, 50.0f, 24.0f, "戻る", COL_BORD);
+    } else if (menu_mode == MENU_SETTINGS) {
+        char elbl[64];
+        snprintf(elbl, sizeof elbl, "検索エンジン: %s (タップで切替)", engines[engine].name);
+        draw_menu_btn(20.0f, 40.0f, 280.0f, 30.0f, elbl, COL_TB);
+
+        char ilbl[64];
+        snprintf(ilbl, sizeof ilbl, "画像の自動読み込み: %s", enable_images ? "ON (有効)" : "OFF (テキストのみ)");
+        draw_menu_btn(20.0f, 78.0f, 280.0f, 30.0f, ilbl, enable_images ? COL_TB : COL_BORD);
+
+        char devinfo[80];
+        snprintf(devinfo, sizeof devinfo, "機種判定: %s / 最大解像度: %dpx",
+                 is_new3ds ? "New 3DS (804MHz)" : "Old 3DS (268MHz)", max_tex_side);
+        draw_menu_text(devinfo, 22.0f, 120.0f, 0.40f, COL_TEXT);
+        draw_menu_text("履歴保存先: sdmc:/3ds/3dsbrowser/", 22.0f, 138.0f, 0.38f, COL_TEXT);
+
+        draw_menu_btn(20.0f, 162.0f, 280.0f, 24.0f, "戻る", COL_BORD);
+    }
+}
+
+static int handle_menu_touch(int px, int py) {
+    if (menu_mode == MENU_NONE) return 0;
+
+    /* 閉じるボタン (×) またはパネル外タップ */
+    if ((px >= 274 && px <= 306 && py >= 10 && py <= 30) || px < 10 || px > 310 || py < 8 || py > 194) {
+        menu_mode = MENU_NONE;
+        return 1;
+    }
+
+    if (menu_mode == MENU_MAIN) {
+        if (px >= 24 && px <= 296) {
+            if (py >= 44 && py <= 76) { menu_mode = MENU_TABS; return 1; }
+            if (py >= 84 && py <= 116) { hist_scroll = 0; menu_mode = MENU_HIST; return 1; }
+            if (py >= 124 && py <= 156) { menu_mode = MENU_SETTINGS; return 1; }
+        }
+    } else if (menu_mode == MENU_TABS) {
+        for (int i = 0; i < MAX_TABS; i++) {
+            float y = 38.0f + i * 30.0f;
+            if (py >= y && py <= y + 25.0f) {
+                if (tabs[i].used && px >= 268 && px <= 302) {
+                    close_tab(i);
+                    return 1;
+                }
+                if (px >= 18 && px <= 264) {
+                    menu_mode = MENU_NONE;
+                    if (tabs[i].used) switch_tab(i);
+                    else new_tab();
+                    return 1;
+                }
+            }
+        }
+        if (py >= 162 && py <= 186) {
+            if (px >= 18 && px <= 154) { menu_mode = MENU_NONE; new_tab(); return 1; }
+            if (px >= 166 && px <= 302) { menu_mode = MENU_MAIN; return 1; }
+        }
+    } else if (menu_mode == MENU_HIST) {
+        for (int r = 0; r < 4; r++) {
+            int idx = hist_scroll + r;
+            if (idx >= n_saved_hist) break;
+            float y = 38.0f + r * 30.0f;
+            if (px >= 18 && px <= 302 && py >= y && py <= y + 26.0f) {
+                char u[URL_MAX];
+                snprintf(u, sizeof u, "%s", saved_hist[idx].url);
+                menu_mode = MENU_NONE;
+                navigate(u, NULL);
+                return 1;
+            }
+        }
+        if (py >= 162 && py <= 186) {
+            if (px >= 18 && px <= 82) { if (hist_scroll >= 4) hist_scroll -= 4; return 1; }
+            if (px >= 88 && px <= 152) { if (hist_scroll + 4 < n_saved_hist) hist_scroll += 4; return 1; }
+            if (px >= 162 && px <= 246) { clear_saved_history(); return 1; }
+            if (px >= 252 && px <= 302) { menu_mode = MENU_MAIN; return 1; }
+        }
+    } else if (menu_mode == MENU_SETTINGS) {
+        if (px >= 20 && px <= 300) {
+            if (py >= 40 && py <= 70) {
+                engine = (engine + 1) % N_ENGINES;
+                snprintf(status, sizeof status, "検索エンジン: %s", engines[engine].name);
+                ui_dirty = 1;
+                return 1;
+            }
+            if (py >= 78 && py <= 108) {
+                enable_images = !enable_images;
+                if (!enable_images) free_images();
+                relayout_keep();
+                snprintf(status, sizeof status, "画像表示: %s", enable_images ? "ON" : "OFF");
+                ui_dirty = 1;
+                return 1;
+            }
+            if (py >= 162 && py <= 186) {
+                menu_mode = MENU_MAIN;
+                return 1;
+            }
+        }
+    }
+    return 1;
+}
+
 static void draw_bar(void) {
     if (!show_bar) return;
     C2D_DrawRectSolid(0, 240.0f - BAR_H, 0.0f, 320.0f, BAR_H, C2D_Color32(235, 238, 245, 255));
@@ -1267,13 +1644,10 @@ static void draw_bar(void) {
     C2D_DrawText(&tBar, C2D_WithColor, 4.0f, 240.0f - BAR_H + 1.0f, 0.0f, 0.38f, 0.38f, COL_TEXT);
     for (int i = 0; i < B_COUNT; i++) {
         Btn *b = &btns[i];
-        C2D_DrawRectSolid(b->x, b->y, 0.0f, b->w, b->h, i == pressed ? COL_TBP : COL_TB);
-        if (i == B_ENGINE)
-            C2D_DrawText(&tEng[engine], C2D_WithColor, b->x + (b->w - tEngW[engine]) / 2,
-                         b->y + (b->h - b->th) / 2, 0.0f, 0.42f, 0.42f, COL_TBTX);
-        else
-            C2D_DrawText(&b->t, C2D_WithColor, b->x + (b->w - b->tw) / 2, b->y + (b->h - b->th) / 2,
-                         0.0f, 0.5f, 0.5f, COL_TBTX);
+        u32 bg = (i == B_MENU && menu_mode != MENU_NONE) ? COL_TBP : (i == pressed ? COL_TBP : COL_TB);
+        C2D_DrawRectSolid(b->x, b->y, 0.0f, b->w, b->h, bg);
+        C2D_DrawText(&b->t, C2D_WithColor, b->x + (b->w - b->tw) / 2, b->y + (b->h - b->th) / 2,
+                     0.0f, 0.5f, 0.5f, COL_TBTX);
     }
 }
 
@@ -1286,23 +1660,20 @@ static void draw_frame(void) {
     C2D_TargetClear(botT, COL_BG);
     C2D_SceneBegin(botT);
     draw_page(1);
+    draw_menu_overlay();
     draw_bar();
     C3D_FrameEnd(0);
 }
 
 static void do_action(int id) {
     switch (id) {
-    case B_BACK:   if (hpos > 0) go_hist(hpos - 1); break;
-    case B_FWD:    if (hpos >= 0 && hpos + 1 < hcount) go_hist(hpos + 1); break;
-    case B_RELOAD: reload_page(); break;
-    case B_URL:    prompt_url(); break;
-    case B_ENGINE:
-        engine = (engine + 1) % N_ENGINES;
-        snprintf(status, sizeof status, "検索エンジン: %s", engines[engine].name);
-        ui_dirty = 1;
-        break;
+    case B_BACK:   menu_mode = MENU_NONE; if (hpos > 0) go_hist(hpos - 1); break;
+    case B_FWD:    menu_mode = MENU_NONE; if (hpos >= 0 && hpos + 1 < hcount) go_hist(hpos + 1); break;
+    case B_RELOAD: menu_mode = MENU_NONE; reload_page(); break;
+    case B_URL:    menu_mode = MENU_NONE; prompt_url(); break;
     case B_ZOUT:   set_zoom(zoom * 0.8f); break;
     case B_ZIN:    set_zoom(zoom * 1.25f); break;
+    case B_MENU:   menu_mode = (menu_mode == MENU_NONE) ? MENU_MAIN : MENU_NONE; break;
     }
 }
 
@@ -1339,6 +1710,7 @@ int main(void) {
     uiBuf = C2D_TextBufNew(256);
     barBuf = C2D_TextBufNew(512);
     measBuf = C2D_TextBufNew(64);
+    menuBuf = C2D_TextBufNew(2048);
     for (int i = 0; i < 0x10000; i++) cpw[i] = -1.0f;
 
     {
@@ -1350,29 +1722,18 @@ int main(void) {
     }
     S0 = 16.0f / baseH;
     init_ui();
+    load_history_file();
 
     doc_init(&doc);
-    {
-        char welcome[768];
-        snprintf(welcome, sizeof welcome,
-            "<h2>3DS Browser v1.0 (%s)</h2>"
-            "<p>下画面の「URL」かXボタンでアドレスを入力します（予測変換対応）。キーワードを入れると検索します。</p>"
-            "<p>スライドパッド / 下画面ドラッグ: ページを動かす<br>"
-            "十字キー / ZL・ZR: リンク・バナーを選択、Aで開く<br>"
-            "L / R: 縮小 / 拡大<br>"
-            "下画面タップ: リンク・入力欄・ボタン<br>"
-            "B: 戻る Y: 更新 SELECT: 操作バーの表示切替<br>"
-            "下の検索ボタン: 検索エンジン切替(DDG / Yahoo / Bing / Brave / Mojeek)<br>START: 終了</p>",
-            is_new3ds ? "New 3DS 高画質1024px" : "Old 3DS 標準512px");
-        Doc nd;
-        doc_init(&nd);
-        doc_parse(&nd, welcome, "http://localhost/");
-        install_doc(&nd, "");
-    }
-    if (!http_ok) snprintf(status, sizeof status, "socInit に失敗しました");
-    clamp_pan();
+    tabs[0].used = 1;
+    tabs[0].zoom = DEFAULT_ZOOM;
+    cur_tab = 0;
+    show_welcome_page();
 
-    int touching = 0, tbtn = -1, lastX = 0, lastY = 0;
+    if (!http_ok) snprintf(status, sizeof status, "socInit に失敗しました");
+
+    int touching = 0, tbtn = -1, startX = 0, startY = 0, lastX = 0, lastY = 0;
+    int top_edge_swipe = 0;
     float moved = 0;
 
     while (aptMainLoop()) {
@@ -1380,54 +1741,76 @@ int main(void) {
         u32 kd = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
         if (kd & KEY_START) break;
 
-        /* スライドパッドでページスクロール */
-        circlePosition cp;
-        hidCircleRead(&cp);
-        float ax = fabsf((float)cp.dx) > 20 ? cp.dx / 156.0f : 0;
-        float ay = fabsf((float)cp.dy) > 20 ? cp.dy / 156.0f : 0;
-        panx += ax * 10.0f;
-        pany -= ay * 10.0f;
+        if (menu_mode == MENU_NONE) {
+            circlePosition cp;
+            hidCircleRead(&cp);
+            float ax = fabsf((float)cp.dx) > 20 ? cp.dx / 156.0f : 0;
+            float ay = fabsf((float)cp.dy) > 20 ? cp.dy / 156.0f : 0;
+            panx += ax * 10.0f;
+            pany -= ay * 10.0f;
 
-        /* 十字キー / ZL・ZR でリンク・バナーを順に移動 */
-        if (kd & (KEY_DDOWN | KEY_DRIGHT | KEY_ZR)) select_link(+1);
-        if (kd & (KEY_DUP | KEY_DLEFT | KEY_ZL)) select_link(-1);
+            if (kd & (KEY_DDOWN | KEY_DRIGHT | KEY_ZR)) select_link(+1);
+            if (kd & (KEY_DUP | KEY_DLEFT | KEY_ZL)) select_link(-1);
 
-        if (kh & KEY_L) set_zoom(zoom * 0.97f);
-        if (kh & KEY_R) set_zoom(zoom * 1.03f);
+            if (kh & KEY_L) set_zoom(zoom * 0.97f);
+            if (kh & KEY_R) set_zoom(zoom * 1.03f);
 
-        if ((kd & KEY_A) && sel >= 0 && sel < doc.nlinks) open_link(sel);
-        if ((kd & KEY_B) && hpos > 0) go_hist(hpos - 1);
-        if (kd & KEY_X) prompt_url();
-        if (kd & KEY_Y) reload_page();
+            if ((kd & KEY_A) && sel >= 0 && sel < doc.nlinks) open_link(sel);
+            if ((kd & KEY_B) && hpos > 0) go_hist(hpos - 1);
+            if (kd & KEY_X) prompt_url();
+            if (kd & KEY_Y) reload_page();
+        } else {
+            if (kd & KEY_B) {
+                if (menu_mode == MENU_MAIN) menu_mode = MENU_NONE;
+                else menu_mode = MENU_MAIN;
+            }
+        }
         if (kd & KEY_SELECT) show_bar = !show_bar;
 
         if (kd & KEY_TOUCH) {
             touchPosition tp;
             hidTouchRead(&tp);
             touching = 1;
-            lastX = tp.px; lastY = tp.py;
+            startX = lastX = tp.px;
+            startY = lastY = tp.py;
             moved = 0;
             tbtn = hit_button(tp.px, tp.py);
             pressed = tbtn;
+            /* 下画面の上端 (Y <= 28px) からのスワイプ判定開始 */
+            top_edge_swipe = (tbtn < 0 && menu_mode == MENU_NONE && tp.py <= 28) ? 1 : 0;
         }
         if ((kh & KEY_TOUCH) && touching) {
             touchPosition tp;
             hidTouchRead(&tp);
-            if (tbtn < 0) {
+            if (tbtn < 0 && menu_mode == MENU_NONE) {
                 float dx = (float)(tp.px - lastX), dy = (float)(tp.py - lastY);
                 moved += fabsf(dx) + fabsf(dy);
-                if (moved > 8.0f) { panx -= dx; pany -= dy; }
-            } else {
+                /* 上端から下方向へ 32px 以上スワイプしたら URL 入力窓を起動 */
+                if (top_edge_swipe && (tp.py - startY) >= 32 && abs(tp.px - startX) < 60) {
+                    touching = 0;
+                    top_edge_swipe = 0;
+                    prompt_url();
+                } else if (!top_edge_swipe && moved > 8.0f) {
+                    panx -= dx;
+                    pany -= dy;
+                }
+            } else if (tbtn >= 0) {
                 pressed = hit_button(tp.px, tp.py) == tbtn ? tbtn : -1;
             }
             lastX = tp.px; lastY = tp.py;
         }
         if ((ku & KEY_TOUCH) && touching) {
             touching = 0;
+            top_edge_swipe = 0;
             int hb = hit_button(lastX, lastY);
             pressed = -1;
-            if (tbtn >= 0) { if (hb == tbtn) do_action(tbtn); }
-            else if (moved <= 8.0f) tap_at((float)lastX + 40.0f, (float)lastY + 240.0f);
+            if (tbtn >= 0) {
+                if (hb == tbtn) do_action(tbtn);
+            } else if (menu_mode != MENU_NONE) {
+                handle_menu_touch(lastX, lastY);
+            } else if (moved <= 8.0f) {
+                tap_at((float)lastX + 40.0f, (float)lastY + 240.0f);
+            }
             tbtn = -1;
         }
 
@@ -1437,12 +1820,14 @@ int main(void) {
         pump_images();
     }
 
+    save_view();
     free_images();
     doc_free(&doc);
     C2D_TextBufDelete(pageBuf);
     C2D_TextBufDelete(uiBuf);
     C2D_TextBufDelete(barBuf);
     C2D_TextBufDelete(measBuf);
+    C2D_TextBufDelete(menuBuf);
     if (font) C2D_FontFree(font);
     if (g_curlm) curl_multi_cleanup(g_curlm);
     if (g_curl) curl_easy_cleanup(g_curl);
