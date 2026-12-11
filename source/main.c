@@ -19,11 +19,8 @@
 #define CANVAS_H 480.0f        /* 上画面+下画面の高さ */
 #define BAR_H 40.0f            /* 下画面の操作バーの高さ */
 #define MAX_BODY (2 * 1024 * 1024)
-#define MAX_IMG_BYTES (1500 * 1000)
-#define MAX_TEX_SIDE 256
-#define MAX_TEX_TOTAL (14 * 1024 * 1024)
-#define MAX_IMG_PIXELS 1600000LL
-#define MAX_PARALLEL_IMGS 4    /* 同時並列ダウンロード数 */
+#define MAX_IMG_BYTES (2 * 1024 * 1024)
+#define MAX_PARALLEL_CAP 4     /* スロット配列の最大数 */
 #define URL_MAX 1024
 #define HIST_MAX 32
 #define SOC_ALIGN      0x1000
@@ -41,6 +38,13 @@
 #define COL_TB    C2D_Color32(55, 70, 110, 255)
 #define COL_TBP   C2D_Color32(30, 40, 75, 255)
 #define COL_TBTX  C2D_Color32(255, 255, 255, 255)
+
+/* ---------- 機種別ハードウェア上限設定 ---------- */
+static bool is_new3ds = false;
+static int max_tex_side = 512;
+static size_t max_tex_total = 9 * 1024 * 1024;
+static long long max_img_pixels = 2000000LL;
+static int max_parallel_imgs = 2;
 
 /* ---------- グローバル ---------- */
 static u32 *soc_buffer;
@@ -104,7 +108,7 @@ typedef struct {
     CurlWriteCtx wctx;
     CurlHdrCtx hctx;
 } ImgSlot;
-static ImgSlot slots[MAX_PARALLEL_IMGS];
+static ImgSlot slots[MAX_PARALLEL_CAP];
 
 /* ---------- 履歴 ---------- */
 typedef struct { char url[URL_MAX]; float panx, pany, zoom; } Hist;
@@ -496,7 +500,7 @@ static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
     struct curl_slist *hdrs = curl_slist_append(NULL, "Accept-Language: ja,en;q=0.8");
 
     curl_easy_setopt(g_curl, CURLOPT_URL, url0);
-    curl_easy_setopt(g_curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.8");
+    curl_easy_setopt(g_curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.9");
     curl_easy_setopt(g_curl, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(g_curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(g_curl, CURLOPT_MAXREDIRS, 8L);
@@ -544,7 +548,7 @@ static void cleanup_slot(int s) {
 }
 
 static void free_images(void) {
-    for (int s = 0; s < MAX_PARALLEL_IMGS; s++) cleanup_slot(s);
+    for (int s = 0; s < MAX_PARALLEL_CAP; s++) cleanup_slot(s);
     for (int i = 0; i < nist; i++)
         if (ist[i].st == 1) C3D_TexDelete(&ist[i].tex);
     free(ist);
@@ -615,23 +619,24 @@ static void swizzle_rgba5551(const unsigned char *px, int nw, int nh, C3D_Tex *t
     }
 }
 
-/* VRAM上限に近づいたら現在画面から遠い画像のテクスチャを自動解放する */
-static void evict_far_images(void) {
-    if (tex_total <= MAX_TEX_TOTAL - (1024 * 1024)) return;
+/* メモリ確保前に、現在画面から離れた画像のテクスチャを解放して空きを作る */
+static void evict_far_images(size_t need_bytes) {
     float cy = pany + CANVAS_H * 0.5f;
-    int far_idx = -1;
-    float far_dist = 0.0f;
+    while (tex_total + need_bytes > max_tex_total) {
+        int far_idx = -1;
+        float far_dist = 0.0f;
 
-    for (int i = 0; i < nist; i++) {
-        if (ist[i].st != 1) continue;
-        float y = imgy && imgy[i] >= 0 ? imgy[i] * zoom : 0.0f;
-        float d = fabsf(y - cy);
-        if (d > CANVAS_H * 4.0f && d > far_dist) {
-            far_dist = d;
-            far_idx = i;
+        for (int i = 0; i < nist; i++) {
+            if (ist[i].st != 1) continue;
+            float y = imgy && imgy[i] >= 0 ? imgy[i] * zoom : 0.0f;
+            float d = fabsf(y - cy);
+            if (d > CANVAS_H * 0.8f && d > far_dist) {
+                far_dist = d;
+                far_idx = i;
+            }
         }
-    }
-    if (far_idx >= 0) {
+        if (far_idx < 0) break;
+
         size_t freed = (size_t)ist[far_idx].tex.width * ist[far_idx].tex.height * 2;
         C3D_TexDelete(&ist[far_idx].tex);
         ist[far_idx].st = 0;
@@ -643,12 +648,7 @@ static void evict_far_images(void) {
 static void decode_downloaded_image(int i, Buf *raw, const char *ct, long code) {
     ImgSt *s = &ist[i];
     s->st = 2;
-    evict_far_images();
 
-    if (tex_total > MAX_TEX_TOTAL) {
-        snprintf(last_img_err, sizeof last_img_err, "VRAM上限");
-        return;
-    }
     if (code >= 400 || !raw->d || raw->n < 16) {
         snprintf(last_img_err, sizeof last_img_err, "HTTP %ld (%uB)", code, (unsigned)raw->n);
         return;
@@ -660,7 +660,7 @@ static void decode_downloaded_image(int i, Buf *raw, const char *ct, long code) 
 
     if (is_webp) {
         if (!WebPGetInfo((const uint8_t *)raw->d, raw->n, &w, &h) ||
-            w <= 0 || h <= 0 || (long long)w * h > MAX_IMG_PIXELS) {
+            w <= 0 || h <= 0 || (long long)w * h > max_img_pixels) {
             snprintf(last_img_err, sizeof last_img_err, "WebP不正(%dx%d)", w, h);
             return;
         }
@@ -671,7 +671,7 @@ static void decode_downloaded_image(int i, Buf *raw, const char *ct, long code) 
         }
     } else {
         if (!stbi_info_from_memory((const unsigned char *)raw->d, (int)raw->n, &w, &h, &comp) ||
-            w <= 0 || h <= 0 || (long long)w * h > MAX_IMG_PIXELS) {
+            w <= 0 || h <= 0 || (long long)w * h > max_img_pixels) {
             snprintf(last_img_err, sizeof last_img_err, "%.24s(%.24s)", stbi_failure_reason(), ct);
             return;
         }
@@ -685,8 +685,8 @@ static void decode_downloaded_image(int i, Buf *raw, const char *ct, long code) 
     int nw = w, nh = h;
     unsigned char *use = px;
     unsigned char *scaled = NULL;
-    if (nw > MAX_TEX_SIDE || nh > MAX_TEX_SIDE) {
-        float f = (float)MAX_TEX_SIDE / (float)(nw > nh ? nw : nh);
+    if (nw > max_tex_side || nh > max_tex_side) {
+        float f = (float)max_tex_side / (float)(nw > nh ? nw : nh);
         nw = (int)(w * f); nh = (int)(h * f);
         if (nw < 1) nw = 1;
         if (nh < 1) nh = 1;
@@ -698,9 +698,13 @@ static void decode_downloaded_image(int i, Buf *raw, const char *ct, long code) 
         }
         use = scaled;
     }
+
     unsigned tw = pow2_ge((unsigned)nw), th = pow2_ge((unsigned)nh);
-    if (!C3D_TexInit(&s->tex, (u16)tw, (u16)th, GPU_RGBA5551)) {
-        snprintf(last_img_err, sizeof last_img_err, "TexInit失敗(%ux%u)", tw, th);
+    size_t need_bytes = (size_t)tw * th * 2;
+    evict_far_images(need_bytes);
+
+    if (tex_total + need_bytes > max_tex_total || !C3D_TexInit(&s->tex, (u16)tw, (u16)th, GPU_RGBA5551)) {
+        snprintf(last_img_err, sizeof last_img_err, "VRAM上限(%ux%u)", tw, th);
         free(scaled);
         if (is_webp) WebPFree(px); else stbi_image_free(px);
         return;
@@ -722,13 +726,13 @@ static void decode_downloaded_image(int i, Buf *raw, const char *ct, long code) 
     s->im.subtex = &s->sub;
     s->ow = w; s->oh = h;
     s->st = 1;
-    tex_total += (size_t)tw * th * 2;
+    tex_total += need_bytes;
 }
 
-/* 現在位置と下方向3.5画面分までの優先順位で次の未読込画像を選ぶ */
+/* 現在位置と下方向2.5画面分までの優先順位で次の未読込画像を選ぶ */
 static int pick_next_prefetch_image(void) {
     float view_top = pany - CANVAS_H * 0.5f;
-    float view_bot = pany + CANVAS_H * 3.5f;
+    float view_bot = pany + CANVAS_H * 2.5f;
     int best = -1;
     float best_score = 0.0f;
 
@@ -770,7 +774,7 @@ static int start_image_slot(int s, int img_idx) {
     slots[s].hdrs = curl_slist_append(slots[s].hdrs, "Accept: image/webp,image/png,image/jpeg,image/gif,image/bmp,*/*;q=0.5");
 
     curl_easy_setopt(eh, CURLOPT_URL, doc.imgs[img_idx].url);
-    curl_easy_setopt(eh, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.8");
+    curl_easy_setopt(eh, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo 3DS) 3dsbrowser/0.9");
     curl_easy_setopt(eh, CURLOPT_HTTPHEADER, slots[s].hdrs);
     curl_easy_setopt(eh, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(eh, CURLOPT_MAXREDIRS, 8L);
@@ -793,10 +797,9 @@ static int start_image_slot(int s, int img_idx) {
 
 static void pump_images(void) {
     if (nist <= 0) return;
-    evict_far_images();
 
     int active_cnt = 0;
-    for (int s = 0; s < MAX_PARALLEL_IMGS; s++) {
+    for (int s = 0; s < max_parallel_imgs; s++) {
         if (!slots[s].active) {
             int next = pick_next_prefetch_image();
             if (next >= 0) start_image_slot(s, next);
@@ -814,7 +817,7 @@ static void pump_images(void) {
             if (msg->msg != CURLMSG_DONE) continue;
             CURL *eh = msg->easy_handle;
             int s = -1;
-            for (int k = 0; k < MAX_PARALLEL_IMGS; k++) {
+            for (int k = 0; k < max_parallel_imgs; k++) {
                 if (slots[k].active && slots[k].easy == eh) { s = k; break; }
             }
             if (s < 0) continue;
@@ -844,7 +847,8 @@ static void pump_images(void) {
 
     if (inflight > 0) {
         pending_msg_done = 0;
-        snprintf(status, sizeof status, "画像先読み中 %d/%d (並列%d)", done + failed, nist, inflight);
+        snprintf(status, sizeof status, "[%s] 先読み %d/%d (並列%d)",
+                 is_new3ds ? "N3DS" : "O3DS", done + failed, nist, inflight);
         ui_dirty = 1;
     } else if (!pending_msg_done) {
         pending_msg_done = 1;
@@ -1302,7 +1306,20 @@ static void do_action(int id) {
 
 /* ---------- メイン ---------- */
 int main(void) {
-    osSetSpeedupEnable(true); /* New 3DSでCPUを804MHzに高速化(旧3DSでは無視) */
+    osSetSpeedupEnable(true);
+    APT_CheckNew3DS(&is_new3ds);
+    if (is_new3ds) {
+        max_tex_side = 1024;
+        max_tex_total = 24 * 1024 * 1024;
+        max_img_pixels = 4000000LL;
+        max_parallel_imgs = 3;
+    } else {
+        max_tex_side = 512;
+        max_tex_total = 9 * 1024 * 1024;
+        max_img_pixels = 2000000LL;
+        max_parallel_imgs = 2;
+    }
+
     gfxInitDefault();
     cfguInit();
     C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
@@ -1334,15 +1351,17 @@ int main(void) {
 
     doc_init(&doc);
     {
-        Doc nd;
-        doc_init(&nd);
-        doc_parse(&nd,
-            "<h2>3DS Browser v0.8</h2>"
+        char welcome[768];
+        snprintf(welcome, sizeof welcome,
+            "<h2>3DS Browser v0.9 (%s)</h2>"
             "<p>下画面の「URL」かXボタンでアドレスを入力します。キーワードを入れると検索します。</p>"
             "<p>スティック / 十字キー: ページを動かす<br>L / R: 縮小 / 拡大<br>"
             "下画面をドラッグ: ページを動かす<br>下画面をタップ: リンク・入力欄・ボタン<br>"
             "ZL / ZR: リンクを選択、Aで開く<br>B: 戻る Y: 更新 SELECT: 操作バーの表示切替<br>下の検索ボタン: 検索エンジン切替(DDG / Yahoo / Bing / Brave / Mojeek)<br>START: 終了</p>",
-            "http://localhost/");
+            is_new3ds ? "New 3DS 高画質1024px" : "Old 3DS 標準512px");
+        Doc nd;
+        doc_init(&nd);
+        doc_parse(&nd, welcome, "http://localhost/");
         install_doc(&nd, "");
     }
     if (!http_ok) snprintf(status, sizeof status, "socInit に失敗しました");
