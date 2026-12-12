@@ -759,35 +759,7 @@ static void decode_downloaded_image(int i, Buf *raw, const char *ct, long code) 
         return;
     }
 
-    int w = 0, h = 0, comp = 0;
-    unsigned char *px = NULL;
-    int is_webp = is_webp_data((const unsigned char *)raw->d, raw->n);
-
-    if (is_webp) {
-        if (!WebPGetInfo((const uint8_t *)raw->d, raw->n, &w, &h) ||
-            w <= 0 || h <= 0 || (long long)w * h > max_img_pixels) {
-            snprintf(last_img_err, sizeof last_img_err, "WebP不正(%dx%d)", w, h);
-            return;
-        }
-        px = WebPDecodeRGBA((const uint8_t *)raw->d, raw->n, &w, &h);
-        if (!px) {
-            snprintf(last_img_err, sizeof last_img_err, "WebPデコード失敗");
-            return;
-        }
-    } else {
-        if (!stbi_info_from_memory((const unsigned char *)raw->d, (int)raw->n, &w, &h, &comp) ||
-            w <= 0 || h <= 0 || (long long)w * h > max_img_pixels) {
-            snprintf(last_img_err, sizeof last_img_err, "%.24s(%.24s)", stbi_failure_reason(), ct);
-            return;
-        }
-        px = stbi_load_from_memory((const unsigned char *)raw->d, (int)raw->n, &w, &h, &comp, 4);
-        if (!px) {
-            snprintf(last_img_err, sizeof last_img_err, "デコード失敗");
-            return;
-        }
-    }
-
-    int nw = w, nh = h;
+int nw = w, nh = h;
     unsigned char *use = px;
     unsigned char *scaled = NULL;
     if (nw > max_tex_side || nh > max_tex_side) {
@@ -796,9 +768,10 @@ static void decode_downloaded_image(int i, Buf *raw, const char *ct, long code) 
         if (nw < 1) nw = 1;
         if (nh < 1) nh = 1;
         scaled = downscale(px, w, h, nw, nh);
+        if (is_webp) WebPFree(px); else stbi_image_free(px);
+        px = NULL;
         if (!scaled) {
             snprintf(last_img_err, sizeof last_img_err, "縮小メモリ不足");
-            if (is_webp) WebPFree(px); else stbi_image_free(px);
             return;
         }
         use = scaled;
@@ -811,13 +784,12 @@ static void decode_downloaded_image(int i, Buf *raw, const char *ct, long code) 
     if (tex_total + need_bytes > max_tex_total || !C3D_TexInit(&s->tex, (u16)tw, (u16)th, GPU_RGBA5551)) {
         snprintf(last_img_err, sizeof last_img_err, "VRAM上限(%ux%u)", tw, th);
         free(scaled);
-        if (is_webp) WebPFree(px); else stbi_image_free(px);
+        if (px) { if (is_webp) WebPFree(px); else stbi_image_free(px); }
         return;
     }
     swizzle_rgba5551(use, nw, nh, &s->tex);
     free(scaled);
-    if (is_webp) WebPFree(px); else stbi_image_free(px);
-
+    if (px) { if (is_webp) WebPFree(px); else stbi_image_free(px); }
     GSPGPU_FlushDataCache(s->tex.data, s->tex.size);
     C3D_TexSetFilter(&s->tex, GPU_LINEAR, GPU_LINEAR);
     C3D_TexSetWrap(&s->tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
@@ -1687,10 +1659,10 @@ int main(void) {
         max_img_pixels = 4000000LL;
         max_parallel_imgs = 3;
     } else {
-        max_tex_side = 512;
-        max_tex_total = 9 * 1024 * 1024;
-        max_img_pixels = 2000000LL;
-        max_parallel_imgs = 2;
+        max_tex_side = 256;
+        max_tex_total = 4 * 1024 * 1024;
+        max_img_pixels = 1200000LL;
+        max_parallel_imgs = 1;
     }
 
     gfxInitDefault();
