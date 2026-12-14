@@ -132,7 +132,6 @@ AccessControlInfo:
    - nwm::UDS
    - ptm:u
    - ptm:sysm
-   - pxidev:dev
    - soc:U
    - ssl:C
    - y2r:u
