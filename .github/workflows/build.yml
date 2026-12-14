@@ -2,22 +2,28 @@ name: Build for 3DS (.cia and .3dsx)
 
 on:
   workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Tag or branch of the upstream source (only when UPSTREAM_REPO is set)"
+        default: ""
   push:
-    branches: [ main, master ]
+    paths:
+      - "*.patch"
+      - ".github/workflows/build.yml"
 
 env:
   # ---------------------------- settings ----------------------------
-  UPSTREAM_REPO: ""
-  UPSTREAM_REF: ""
-  PATCH_GLOB: ""
-  PATCH_STRIP: "1"
+  UPSTREAM_REPO: "2b-zipper/TriCord"
+  UPSTREAM_REF: ${{ inputs.upstream_ref || 'v0.6.1' }}
+  PATCH_GLOB: "tricord-*.patch"
+  PATCH_STRIP: "2"
   DKP_PACKAGES: "3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib"
-  APT_PACKAGES: "python3-pil"
-  MAKE_ARGS: "all cia"
+  APT_PACKAGES: "python3-pil python3-qrcode"
+  MAKE_ARGS: ""
   CIA_TOOLS: "auto"
-  ARTIFACT_GLOBS: "*.cia *.3dsx"
-  APP_NAME: "3DSBrowser"
-  VERSION_FILE: ""
+  ARTIFACT_GLOBS: "*.cia *.3dsx qrcode.png"
+  APP_NAME: ""
+  VERSION_FILE: "resources/AppInfo"
   PUBLISH_RELEASE: "true"
   # ------------------------------------------------------------------
 
@@ -69,25 +75,7 @@ jobs:
           patch -p"${PATCH_STRIP}" < "../$patch_file"
 
       - name: Install the libraries
-        run: dkp-pacman -S --noconfirm --needed ${DKP_PACKAGES} || echo "Skipping dkp-pacman sync (using pre-installed packages)"
-
-      - name: Install libwebp
-        run: |
-          git clone --depth 1 https://chromium.googlesource.com/webm/libwebp.git
-          cmake -S libwebp -B libwebp-build \
-            -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/3DS.cmake" \
-            -DCMAKE_INSTALL_PREFIX="$DEVKITPRO/portlibs/3ds" \
-            -DWEBP_BUILD_ANIM_UTILS=OFF \
-            -DWEBP_BUILD_CWEBP=OFF \
-            -DWEBP_BUILD_DWEBP=OFF \
-            -DWEBP_BUILD_GIF2WEBP=OFF \
-            -DWEBP_BUILD_IMG2WEBP=OFF \
-            -DWEBP_BUILD_VWEBP=OFF \
-            -DWEBP_BUILD_WEBPINFO=OFF \
-            -DWEBP_BUILD_WEBPMUX=OFF \
-            -DWEBP_BUILD_EXTRAS=OFF
-          cmake --build libwebp-build -j"$(nproc)"
-          cmake --install libwebp-build
+        run: dkp-pacman -Syu --noconfirm --needed ${DKP_PACKAGES}
 
       - name: Decide whether makerom and bannertool are needed
         run: |
@@ -160,7 +148,11 @@ jobs:
 
       - name: Build
         working-directory: ${{ env.SRC_DIR }}
-        run: make -j"$(nproc)" ${MAKE_ARGS}
+        run: |
+          make -j"$(nproc)" ${MAKE_ARGS}
+          if [ "$NEED_CIA_TOOLS" = "yes" ] && grep -q '^cia:' Makefile; then
+            make cia
+          fi
 
       - name: Work out the name, version and files
         id: info
@@ -191,14 +183,29 @@ jobs:
           version="${version#v}"
           version=$(echo "$version" | tr ' /' '__')
 
+          cia_file=$(ls *.cia 2>/dev/null | head -n 1 || true)
+          [ -n "$cia_file" ] || cia_file="${name}.cia"
+
           {
             echo "name=$name"
             echo "version=$version"
+            echo "cia_file=$cia_file"
             echo "paths<<PATHS_END"
             for glob in $ARTIFACT_GLOBS; do echo "$SRC_DIR/$glob"; done
             echo "PATHS_END"
           } >> "$GITHUB_OUTPUT"
-          echo "name=$name version=$version"
+          echo "name=$name version=$version cia_file=$cia_file"
+
+      - name: Generate QR Code for FBI
+        working-directory: ${{ env.SRC_DIR }}
+        env:
+          TAG_NAME: v${{ steps.info.outputs.version }}
+          CIA_FILE: ${{ steps.info.outputs.cia_file }}
+        run: |
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}/${CIA_FILE}"
+          echo "Generating QR code for: $url"
+          python3 -c 'import os, qrcode; img = qrcode.make(os.environ["url"]); img.save("qrcode.png")' url="$url" || \
+          python3 -c 'import os, qrcode; qrcode.make(os.environ["CIA_URL"]).save("qrcode.png")' CIA_URL="$url"
 
       - name: Keep the results
         uses: actions/upload-artifact@v4
@@ -213,4 +220,9 @@ jobs:
         with:
           tag_name: v${{ steps.info.outputs.version }}
           name: ${{ steps.info.outputs.name }} ${{ steps.info.outputs.version }}
+          body: |
+            ## FBI Remote Install (QR Code)
+            Scan this QR code with **FBI** (`Remote Install` -> `Scan QR Code`) on your 3DS to install `${{ steps.info.outputs.cia_file }}` directly:
+
+            ![FBI QR Code](https://github.com/${{ github.repository }}/releases/download/v${{ steps.info.outputs.version }}/qrcode.png)
           files: ${{ steps.info.outputs.paths }}
