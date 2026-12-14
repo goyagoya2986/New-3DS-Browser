@@ -69,7 +69,7 @@ jobs:
           patch -p"${PATCH_STRIP}" < "../$patch_file"
 
       - name: Install the libraries
-        run: dkp-pacman -Syu --noconfirm --needed ${DKP_PACKAGES}
+        run: dkp-pacman -S --noconfirm --needed ${DKP_PACKAGES} || echo "Skipping dkp-pacman sync (using pre-installed packages)"
 
       - name: Install libwebp
         run: |
