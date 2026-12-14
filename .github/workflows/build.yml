@@ -7,28 +7,17 @@ on:
 
 env:
   # ---------------------------- settings ----------------------------
-  # Where the source comes from. Empty = this repository. Otherwise "owner/name".
   UPSTREAM_REPO: ""
-  # The tag or branch to build.
   UPSTREAM_REF: ""
-  # Patch files in this repository (unused when UPSTREAM_REPO is empty).
   PATCH_GLOB: ""
   PATCH_STRIP: "1"
-  # Packages to install with dkp-pacman (3ds-libwebp is required for WebP support).
-  DKP_PACKAGES: "3ds-dev 3ds-curl 3ds-webp 3ds-mbedtls 3ds-zlib"
-  # Extra packages to install with apt.
+  DKP_PACKAGES: "3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib"
   APT_PACKAGES: ""
-  # Arguments for make ("all cia" builds both .3dsx and Mode3 .cia).
   MAKE_ARGS: "all cia"
-  # "auto" installs makerom and bannertool when the Makefile mentions them.
   CIA_TOOLS: "auto"
-  # The files to keep, relative to the project folder (separated by spaces).
   ARTIFACT_GLOBS: "*.cia *.3dsx"
-  # A name for the files and the release.
   APP_NAME: "3DSBrowser"
-  # Version file (falls back to Makefile VERSION or git tag/commit).
   VERSION_FILE: ""
-  # "true" publishes a GitHub release with the files.
   PUBLISH_RELEASE: "true"
   # ------------------------------------------------------------------
 
@@ -36,7 +25,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container: devkitpro/devkitarm:latest
-    # Needed to publish the release.
     permissions:
       contents: write
 
@@ -47,7 +35,6 @@ jobs:
           apt-get install -y --no-install-recommends \
             git curl ca-certificates unzip zip patch build-essential cmake pkg-config ${APT_PACKAGES}
 
-      # This repository. With an upstream it only holds the patch files and this workflow.
       - name: Get this repository
         uses: actions/checkout@v4
         with:
@@ -84,6 +71,24 @@ jobs:
       - name: Install the libraries
         run: dkp-pacman -Syu --noconfirm --needed ${DKP_PACKAGES}
 
+      - name: Install libwebp
+        run: |
+          git clone --depth 1 https://chromium.googlesource.com/webm/libwebp.git
+          cmake -S libwebp -B libwebp-build \
+            -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/3DS.cmake" \
+            -DCMAKE_INSTALL_PREFIX="$DEVKITPRO/portlibs/3ds" \
+            -DWEBP_BUILD_ANIM_UTILS=OFF \
+            -DWEBP_BUILD_CWEBP=OFF \
+            -DWEBP_BUILD_DWEBP=OFF \
+            -DWEBP_BUILD_GIF2WEBP=OFF \
+            -DWEBP_BUILD_IMG2WEBP=OFF \
+            -DWEBP_BUILD_VWEBP=OFF \
+            -DWEBP_BUILD_WEBPINFO=OFF \
+            -DWEBP_BUILD_WEBPMUX=OFF \
+            -DWEBP_BUILD_EXTRAS=OFF
+          cmake --build libwebp-build -j"$(nproc)"
+          cmake --install libwebp-build
+
       - name: Decide whether makerom and bannertool are needed
         run: |
           need=no
@@ -95,8 +100,6 @@ jobs:
           echo "NEED_CIA_TOOLS=$need" >> "$GITHUB_ENV"
           echo "makerom and bannertool needed: $need"
 
-      # makerom turns the build into a .cia, and bannertool makes its banner and icon.
-      # Neither comes with devkitPro, so fetch them here.
       - name: Install makerom
         if: env.NEED_CIA_TOOLS == 'yes'
         env:
@@ -113,7 +116,6 @@ jobs:
             curl -fsSL -o makerom.zip "$url"
             unzip -o makerom.zip -d makerom-bin
             install -m 755 "$(find makerom-bin -type f -name makerom | head -n 1)" /usr/local/bin/makerom
-            # The prebuilt file may need a newer glibc than this container has. ldd reports that as "not found".
             if ! ldd /usr/local/bin/makerom 2>&1 | grep -qi 'not found'; then
               need_source=0
             else
@@ -127,7 +129,6 @@ jobs:
             make -C Project_CTR/makerom -j"$(nproc)"
             install -m 755 "$(find Project_CTR/makerom -type f -name makerom -perm -u+x | head -n 1)" /usr/local/bin/makerom
           fi
-          # Fail here, and not later in make, if the installed makerom cannot be started.
           if ldd /usr/local/bin/makerom 2>&1 | grep -qi 'not found'; then
             echo "makerom cannot run in this container"
             ldd /usr/local/bin/makerom
@@ -161,8 +162,6 @@ jobs:
         working-directory: ${{ env.SRC_DIR }}
         run: make -j"$(nproc)" ${MAKE_ARGS}
 
-      # The name comes from APP_NAME or the Makefile's TARGET. The version comes from VERSION_FILE, then the
-      # Makefile, then git, so that a project without any of them still gets a usable name.
       - name: Work out the name, version and files
         id: info
         working-directory: ${{ env.SRC_DIR }}
@@ -189,9 +188,7 @@ jobs:
             version=$(git describe --tags --always 2>/dev/null || true)
           fi
           [ -n "$version" ] || version=$(echo "$GITHUB_SHA" | cut -c1-7)
-          # A version taken from a git tag often starts with "v", and the release tag adds its own.
           version="${version#v}"
-          # A tag name must not hold spaces or slashes.
           version=$(echo "$version" | tr ' /' '__')
 
           {
@@ -210,9 +207,6 @@ jobs:
           path: ${{ steps.info.outputs.paths }}
           if-no-files-found: error
 
-      # A release has a plain download link that the 3DS can open (the Actions artifact needs a GitHub login).
-      # In FBI, choose "Remote Install" -> "Scan QR Code" and scan a QR code of that link to install the .cia
-      # without taking the SD card out.
       - name: Publish a release
         if: env.PUBLISH_RELEASE == 'true'
         uses: softprops/action-gh-release@v2
