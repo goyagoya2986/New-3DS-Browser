@@ -1,25 +1,222 @@
-name: Build 3DS Browser
+name: Build for 3DS (.cia and .3dsx)
 
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+env:
+  # ---------------------------- settings ----------------------------
+  # Where the source comes from. Empty = this repository. Otherwise "owner/name".
+  UPSTREAM_REPO: ""
+  # The tag or branch to build.
+  UPSTREAM_REF: ""
+  # Patch files in this repository (unused when UPSTREAM_REPO is empty).
+  PATCH_GLOB: ""
+  PATCH_STRIP: "1"
+  # Packages to install with dkp-pacman (3ds-libwebp is required for WebP support).
+  DKP_PACKAGES: "3ds-dev 3ds-curl 3ds-libwebp 3ds-mbedtls 3ds-zlib"
+  # Extra packages to install with apt.
+  APT_PACKAGES: ""
+  # Arguments for make ("all cia" builds both .3dsx and Mode3 .cia).
+  MAKE_ARGS: "all cia"
+  # "auto" installs makerom and bannertool when the Makefile mentions them.
+  CIA_TOOLS: "auto"
+  # The files to keep, relative to the project folder (separated by spaces).
+  ARTIFACT_GLOBS: "*.cia *.3dsx"
+  # A name for the files and the release.
+  APP_NAME: "3DSBrowser"
+  # Version file (falls back to Makefile VERSION or git tag/commit).
+  VERSION_FILE: ""
+  # "true" publishes a GitHub release with the files.
+  PUBLISH_RELEASE: "true"
+  # ------------------------------------------------------------------
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    container:
-      image: devkitpro/devkitarm:latest
+    container: devkitpro/devkitarm:latest
+    # Needed to publish the release.
+    permissions:
+      contents: write
+
     steps:
-      - uses: actions/checkout@v4
-      - name: Fetch libwebp
+      - name: Install build tools
         run: |
-          curl -sL https://github.com/webmproject/libwebp/archive/refs/tags/v1.4.0.tar.gz | tar xz
-          mv libwebp-1.4.0 libwebp
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates unzip zip patch build-essential cmake pkg-config ${APT_PACKAGES}
+
+      # This repository. With an upstream it only holds the patch files and this workflow.
+      - name: Get this repository
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Get the upstream source
+        if: env.UPSTREAM_REPO != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_REF }}
+          path: src
+
+      - name: Choose the project folder
+        run: |
+          if [ -n "$UPSTREAM_REPO" ]; then
+            echo "SRC_DIR=src" >> "$GITHUB_ENV"
+          else
+            echo "SRC_DIR=repo" >> "$GITHUB_ENV"
+          fi
+
+      - name: Apply the patch
+        if: env.UPSTREAM_REPO != ''
+        run: |
+          patch_file=$(ls repo/${PATCH_GLOB} 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$patch_file" ]; then
+            echo "No patch matches '${PATCH_GLOB}', building the upstream source as it is."
+            exit 0
+          fi
+          echo "Using $patch_file"
+          cd src
+          patch -p"${PATCH_STRIP}" < "../$patch_file"
+
+      - name: Install the libraries
+        run: dkp-pacman -Syu --noconfirm --needed ${DKP_PACKAGES}
+
+      - name: Decide whether makerom and bannertool are needed
+        run: |
+          need=no
+          case "$CIA_TOOLS" in
+            yes) need=yes ;;
+            no) need=no ;;
+            *) if [ -f "$SRC_DIR/Makefile" ] && grep -qiE 'makerom|bannertool' "$SRC_DIR/Makefile"; then need=yes; fi ;;
+          esac
+          echo "NEED_CIA_TOOLS=$need" >> "$GITHUB_ENV"
+          echo "makerom and bannertool needed: $need"
+
+      # makerom turns the build into a .cia, and bannertool makes its banner and icon.
+      # Neither comes with devkitPro, so fetch them here.
+      - name: Install makerom
+        if: env.NEED_CIA_TOOLS == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          need_source=1
+          url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/3DSGuy/Project_CTR/releases \
+            | grep -o '"browser_download_url": *"[^"]*"' | cut -d'"' -f4 \
+            | grep -i 'makerom' | grep -i 'ubuntu' | grep -i 'x86_64' | head -n 1 || true)
+          if [ -n "$url" ]; then
+            echo "Downloading $url"
+            curl -fsSL -o makerom.zip "$url"
+            unzip -o makerom.zip -d makerom-bin
+            install -m 755 "$(find makerom-bin -type f -name makerom | head -n 1)" /usr/local/bin/makerom
+            # The prebuilt file may need a newer glibc than this container has. ldd reports that as "not found".
+            if ! ldd /usr/local/bin/makerom 2>&1 | grep -qi 'not found'; then
+              need_source=0
+            else
+              echo "The prebuilt makerom does not run here, so it will be built from source."
+              rm -f /usr/local/bin/makerom
+            fi
+          fi
+          if [ "$need_source" = "1" ]; then
+            git clone --depth 1 https://github.com/3DSGuy/Project_CTR.git
+            make -C Project_CTR/makerom deps
+            make -C Project_CTR/makerom -j"$(nproc)"
+            install -m 755 "$(find Project_CTR/makerom -type f -name makerom -perm -u+x | head -n 1)" /usr/local/bin/makerom
+          fi
+          # Fail here, and not later in make, if the installed makerom cannot be started.
+          if ldd /usr/local/bin/makerom 2>&1 | grep -qi 'not found'; then
+            echo "makerom cannot run in this container"
+            ldd /usr/local/bin/makerom
+            exit 1
+          fi
+          echo "makerom is installed: $(command -v makerom)"
+
+      - name: Install bannertool
+        if: env.NEED_CIA_TOOLS == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/Steveice10/bannertool/releases/latest \
+            | grep -o '"browser_download_url": *"[^"]*"' | cut -d'"' -f4 | head -n 1 || true)
+          if [ -n "$url" ]; then
+            echo "Downloading $url"
+            curl -fsSL -o bannertool.zip "$url"
+            unzip -o bannertool.zip -d bannertool-bin
+            install -m 755 "$(find bannertool-bin -type f -path '*linux*' -name bannertool | head -n 1)" /usr/local/bin/bannertool
+          else
+            echo "No prebuilt bannertool found, building it from source"
+            git clone --depth 1 --recursive https://github.com/carstene1ns/3ds-bannertool.git
+            cmake -S 3ds-bannertool -B bannertool-build
+            cmake --build bannertool-build -j"$(nproc)"
+            install -m 755 "$(find bannertool-build -type f -name bannertool | head -n 1)" /usr/local/bin/bannertool
+          fi
+
       - name: Build
-        run: make
-      - name: Upload artifact
+        working-directory: ${{ env.SRC_DIR }}
+        run: make -j"$(nproc)" ${MAKE_ARGS}
+
+      # The name comes from APP_NAME or the Makefile's TARGET. The version comes from VERSION_FILE, then the
+      # Makefile, then git, so that a project without any of them still gets a usable name.
+      - name: Work out the name, version and files
+        id: info
+        working-directory: ${{ env.SRC_DIR }}
+        run: |
+          name="$APP_NAME"
+          if [ -z "$name" ] && [ -f Makefile ]; then
+            name=$(sed -n 's/^TARGET[[:space:]]*[:?]*=[[:space:]]*\([^[:space:]#]*\).*/\1/p' Makefile | head -n 1)
+          fi
+          [ -n "$name" ] || name=$(basename "$PWD")
+
+          version=""
+          if [ -f "$VERSION_FILE" ]; then
+            major=$(sed -n 's/^APP_VERSION_MAJOR[[:space:]]*=[[:space:]]*//p' "$VERSION_FILE" | tr -d '\r[:space:]')
+            minor=$(sed -n 's/^APP_VERSION_MINOR[[:space:]]*=[[:space:]]*//p' "$VERSION_FILE" | tr -d '\r[:space:]')
+            micro=$(sed -n 's/^APP_VERSION_MICRO[[:space:]]*=[[:space:]]*//p' "$VERSION_FILE" | tr -d '\r[:space:]')
+            if [ -n "$major" ] && [ -n "$minor" ] && [ -n "$micro" ]; then
+              version="$major.$minor.$micro"
+            fi
+          fi
+          if [ -z "$version" ] && [ -f Makefile ]; then
+            version=$(sed -n 's/^\(APP_\)\{0,1\}VERSION[[:space:]]*[:?]*=[[:space:]]*\([0-9][0-9A-Za-z._-]*\).*/\2/p' Makefile | head -n 1)
+          fi
+          if [ -z "$version" ]; then
+            version=$(git describe --tags --always 2>/dev/null || true)
+          fi
+          [ -n "$version" ] || version=$(echo "$GITHUB_SHA" | cut -c1-7)
+          # A version taken from a git tag often starts with "v", and the release tag adds its own.
+          version="${version#v}"
+          # A tag name must not hold spaces or slashes.
+          version=$(echo "$version" | tr ' /' '__')
+
+          {
+            echo "name=$name"
+            echo "version=$version"
+            echo "paths<<PATHS_END"
+            for glob in $ARTIFACT_GLOBS; do echo "$SRC_DIR/$glob"; done
+            echo "PATHS_END"
+          } >> "$GITHUB_OUTPUT"
+          echo "name=$name version=$version"
+
+      - name: Keep the results
         uses: actions/upload-artifact@v4
         with:
-          name: browser-3dsx
-          path: browser.3dsx
+          name: ${{ steps.info.outputs.name }}-${{ steps.info.outputs.version }}
+          path: ${{ steps.info.outputs.paths }}
+          if-no-files-found: error
+
+      # A release has a plain download link that the 3DS can open (the Actions artifact needs a GitHub login).
+      # In FBI, choose "Remote Install" -> "Scan QR Code" and scan a QR code of that link to install the .cia
+      # without taking the SD card out.
+      - name: Publish a release
+        if: env.PUBLISH_RELEASE == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.info.outputs.version }}
+          name: ${{ steps.info.outputs.name }} ${{ steps.info.outputs.version }}
+          files: ${{ steps.info.outputs.paths }}
