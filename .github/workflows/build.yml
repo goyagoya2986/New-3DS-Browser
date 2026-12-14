@@ -2,20 +2,17 @@ name: Build for 3DS (.cia and .3dsx)
 
 on:
   workflow_dispatch:
-    inputs:
-      upstream_ref:
-        description: "Tag or branch of the upstream source (only when UPSTREAM_REPO is set)"
-        default: ""
   push:
-    paths:
-      - "*.patch"
-      - ".github/workflows/build.yml"
+    branches:
+      - main
+      - master
 
 env:
   # ---------------------------- settings ----------------------------
-  UPSTREAM_REPO: "2b-zipper/TriCord"
-  UPSTREAM_REF: ${{ inputs.upstream_ref || 'v0.6.1' }}
-  PATCH_GLOB: "tricord-*.patch"
+  # 空にすることでこのリポジトリ自身のソースをビルドします
+  UPSTREAM_REPO: ""
+  UPSTREAM_REF: ""
+  PATCH_GLOB: ""
   PATCH_STRIP: "2"
   DKP_PACKAGES: "3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib"
   APT_PACKAGES: "python3-pil python3-qrcode"
@@ -46,36 +43,23 @@ jobs:
         with:
           path: repo
 
-      - name: Get the upstream source
-        if: env.UPSTREAM_REPO != ''
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.UPSTREAM_REPO }}
-          ref: ${{ env.UPSTREAM_REF }}
-          path: src
-
       - name: Choose the project folder
-        run: |
-          if [ -n "$UPSTREAM_REPO" ]; then
-            echo "SRC_DIR=src" >> "$GITHUB_ENV"
-          else
-            echo "SRC_DIR=repo" >> "$GITHUB_ENV"
-          fi
-
-      - name: Apply the patch
-        if: env.UPSTREAM_REPO != ''
-        run: |
-          patch_file=$(ls repo/${PATCH_GLOB} 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -z "$patch_file" ]; then
-            echo "No patch matches '${PATCH_GLOB}', building the upstream source as it is."
-            exit 0
-          fi
-          echo "Using $patch_file"
-          cd src
-          patch -p"${PATCH_STRIP}" < "../$patch_file"
+        run: echo "SRC_DIR=repo" >> "$GITHUB_ENV"
 
       - name: Install the libraries
-        run: dkp-pacman -Syu --noconfirm --needed ${DKP_PACKAGES}
+        run: |
+          dkp-pacman -Syu --noconfirm --needed ${DKP_PACKAGES}
+          # libwebp のビルドとインストール
+          git clone --depth 1 https://chromium.googlesource.com/webm/libwebp
+          cd libwebp
+          cmake -B build -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/3DS.cmake \
+            -DCMAKE_INSTALL_PREFIX=/opt/devkitpro/portlibs/3ds \
+            -DWEBP_BUILD_ANIM_UTILS=OFF -DWEBP_BUILD_CWEBP=OFF -DWEBP_BUILD_DWEBP=OFF \
+            -DWEBP_BUILD_GIF2WEBP=OFF -DWEBP_BUILD_IMG2WEBP=OFF -DWEBP_BUILD_VWEBP=OFF \
+            -DWEBP_BUILD_WEBPINFO=OFF -DWEBP_BUILD_LIBWEBPMUX=OFF -DWEBP_BUILD_WEBPMUX=OFF \
+            -DWEBP_BUILD_EXTRAS=OFF
+          cmake --build build -j"$(nproc)"
+          cmake --install build
 
       - name: Decide whether makerom and bannertool are needed
         run: |
@@ -86,7 +70,6 @@ jobs:
             *) if [ -f "$SRC_DIR/Makefile" ] && grep -qiE 'makerom|bannertool' "$SRC_DIR/Makefile"; then need=yes; fi ;;
           esac
           echo "NEED_CIA_TOOLS=$need" >> "$GITHUB_ENV"
-          echo "makerom and bannertool needed: $need"
 
       - name: Install makerom
         if: env.NEED_CIA_TOOLS == 'yes'
@@ -100,14 +83,12 @@ jobs:
             | grep -o '"browser_download_url": *"[^"]*"' | cut -d'"' -f4 \
             | grep -i 'makerom' | grep -i 'ubuntu' | grep -i 'x86_64' | head -n 1 || true)
           if [ -n "$url" ]; then
-            echo "Downloading $url"
             curl -fsSL -o makerom.zip "$url"
             unzip -o makerom.zip -d makerom-bin
             install -m 755 "$(find makerom-bin -type f -name makerom | head -n 1)" /usr/local/bin/makerom
             if ! ldd /usr/local/bin/makerom 2>&1 | grep -qi 'not found'; then
               need_source=0
             else
-              echo "The prebuilt makerom does not run here, so it will be built from source."
               rm -f /usr/local/bin/makerom
             fi
           fi
@@ -117,12 +98,6 @@ jobs:
             make -C Project_CTR/makerom -j"$(nproc)"
             install -m 755 "$(find Project_CTR/makerom -type f -name makerom -perm -u+x | head -n 1)" /usr/local/bin/makerom
           fi
-          if ldd /usr/local/bin/makerom 2>&1 | grep -qi 'not found'; then
-            echo "makerom cannot run in this container"
-            ldd /usr/local/bin/makerom
-            exit 1
-          fi
-          echo "makerom is installed: $(command -v makerom)"
 
       - name: Install bannertool
         if: env.NEED_CIA_TOOLS == 'yes'
@@ -134,12 +109,10 @@ jobs:
             https://api.github.com/repos/Steveice10/bannertool/releases/latest \
             | grep -o '"browser_download_url": *"[^"]*"' | cut -d'"' -f4 | head -n 1 || true)
           if [ -n "$url" ]; then
-            echo "Downloading $url"
             curl -fsSL -o bannertool.zip "$url"
             unzip -o bannertool.zip -d bannertool-bin
             install -m 755 "$(find bannertool-bin -type f -path '*linux*' -name bannertool | head -n 1)" /usr/local/bin/bannertool
           else
-            echo "No prebuilt bannertool found, building it from source"
             git clone --depth 1 --recursive https://github.com/carstene1ns/3ds-bannertool.git
             cmake -S 3ds-bannertool -B bannertool-build
             cmake --build bannertool-build -j"$(nproc)"
@@ -177,9 +150,8 @@ jobs:
             version=$(sed -n 's/^\(APP_\)\{0,1\}VERSION[[:space:]]*[:?]*=[[:space:]]*\([0-9][0-9A-Za-z._-]*\).*/\2/p' Makefile | head -n 1)
           fi
           if [ -z "$version" ]; then
-            version=$(git describe --tags --always 2>/dev/null || true)
+            version="1.0.${GITHUB_RUN_NUMBER}"
           fi
-          [ -n "$version" ] || version=$(echo "$GITHUB_SHA" | cut -c1-7)
           version="${version#v}"
           version=$(echo "$version" | tr ' /' '__')
 
