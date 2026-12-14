@@ -36,11 +36,11 @@ APP_AUTHOR  := Homebrew
 APP_ICON    := $(DEVKITPRO)/libctru/default_icon.png
 
 cia: $(TARGET).elf
-	python3 -c 'from PIL import Image; img = Image.new("RGBA", (256, 128), (30, 35, 45, 255)); icon = Image.open("$(APP_ICON)").resize((96, 96)); img.paste(icon, (80, 16), icon if icon.mode=="RGBA" else None); img.save("banner.png")'
-	bannertool makebanner -i banner.png -a "$(APP_AUTHOR)" -t "$(APP_TITLE)" -o banner.bnr
+	python3 -c 'import wave; from PIL import Image; img = Image.new("RGBA", (256, 128), (30, 35, 45, 255)); icon = Image.open("$(APP_ICON)").resize((96, 96)); img.paste(icon, (80, 16), icon if icon.mode=="RGBA" else None); img.save("banner.png"); w = wave.open("silent.wav", "wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(22050); w.writeframes(b"\x00\x00" * 2205); w.close()'
+	bannertool makebanner -i banner.png -a silent.wav -o banner.bnr
 	bannertool makesmdh -s "$(APP_TITLE)" -l "$(APP_TITLE)" -p "$(APP_AUTHOR)" -i $(APP_ICON) -o icon.icn
 	makerom -f cia -o $(TARGET).cia -elf $(TARGET).elf -rsf app.rsf -banner banner.bnr -icon icon.icn -target t
-	rm -f banner.png banner.bnr icon.icn
+	rm -f banner.png silent.wav banner.bnr icon.icn
 
 clean:
 	rm -f $(OBJ) $(TARGET).elf $(TARGET).3dsx $(TARGET).cia
