@@ -12,7 +12,7 @@ env:
   PATCH_GLOB: ""
   PATCH_STRIP: "1"
   DKP_PACKAGES: "3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib"
-  APT_PACKAGES: ""
+  APT_PACKAGES: "python3-pil"
   MAKE_ARGS: "all cia"
   CIA_TOOLS: "auto"
   ARTIFACT_GLOBS: "*.cia *.3dsx"
