@@ -5,9 +5,6 @@ BasicInfo:
   ContentType             : Application
   Logo                    : Homebrew
 
-RomFs:
-  RootPath                : romfs
-
 TitleInfo:
   Platform                : CTR
   Category                : Application
@@ -21,13 +18,8 @@ Option:
   EnableCompress          : true
 
 AccessControlInfo:
-  CoreVersion             : 2
-  DescVersion             : 2
-  ReleaseKernelMajor      : "02"
-  ReleaseKernelMinor      : "33"
   UseExtSaveData          : false
   ExtSaveDataId           : 0x00000000
-  UseExtendedSaveDataAccessControl: false
   FileSystemAccess:
    - DirectSdmc
   IoAccessControl:
@@ -106,7 +98,6 @@ AccessControlInfo:
     UnmapMemoryBlock: 32
     WaitSynchronization1: 36
     WaitSynchronizationN: 37
-  InterruptNumbers:
   ServiceAccessControl:
    - APT:U
    - $hax
