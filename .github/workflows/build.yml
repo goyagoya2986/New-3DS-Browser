@@ -202,10 +202,9 @@ jobs:
           TAG_NAME: v${{ steps.info.outputs.version }}
           CIA_FILE: ${{ steps.info.outputs.cia_file }}
         run: |
-          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}/${CIA_FILE}"
-          echo "Generating QR code for: $url"
-          python3 -c 'import os, qrcode; img = qrcode.make(os.environ["url"]); img.save("qrcode.png")' url="$url" || \
-          python3 -c 'import os, qrcode; qrcode.make(os.environ["CIA_URL"]).save("qrcode.png")' CIA_URL="$url"
+          export CIA_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}/${CIA_FILE}"
+          echo "Generating QR code for: $CIA_URL"
+          python3 -c 'import os, qrcode; qrcode.make(os.environ["CIA_URL"]).save("qrcode.png")'
 
       - name: Keep the results
         uses: actions/upload-artifact@v4
