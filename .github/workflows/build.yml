@@ -15,7 +15,7 @@ env:
   PATCH_GLOB: ""
   PATCH_STRIP: "1"
   # Packages to install with dkp-pacman (3ds-libwebp is required for WebP support).
-  DKP_PACKAGES: "3ds-dev 3ds-curl 3ds-libwebp 3ds-mbedtls 3ds-zlib"
+  DKP_PACKAGES: "3ds-dev 3ds-curl 3ds-webp 3ds-mbedtls 3ds-zlib"
   # Extra packages to install with apt.
   APT_PACKAGES: ""
   # Arguments for make ("all cia" builds both .3dsx and Mode3 .cia).
