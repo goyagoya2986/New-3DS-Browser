@@ -18,6 +18,10 @@ Option:
   EnableCompress          : true
 
 AccessControlInfo:
+  CoreVersion             : 2
+  DescVersion             : 2
+  ReleaseKernelMajor      : "02"
+  ReleaseKernelMinor      : "33"
   UseExtSaveData          : false
   ExtSaveDataId           : 0x00000000
   FileSystemAccess:
@@ -32,6 +36,7 @@ AccessControlInfo:
    - CreateSeed
    - UseCardSpi
   MemoryType              : Application
+  HandleTableSize         : 0x200
   SystemMode              : 96MB
   IdealProcessor          : 0
   AffinityMask            : 1
