@@ -1290,14 +1290,26 @@ static void reload_page(void) {
     load_page(u, NULL, 1);
 }
 
-/* ---------- 入力 (Arm11クラッシュ防止・安全なswkbd呼び出し) ---------- */
+/* ---------- 入力 (Arm11 0x1F4C7800 共有メモリ競合の完全回避) ---------- */
 static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
     if (!out || sz < 8) return 0;
 
-    /* 並列通信スロットとGPU描画を完全に同期・停止してからアプレットを起動 */
+    /* 1. 通信とGPU描画を完全停止 */
     pause_all_image_slots();
     C3D_FrameSync();
     gspWaitForVBlank();
+
+    /* 2. システムフォントの共有メモリ(0x1F4C7800帯)を一旦アンマップしてswkbdと競合させない */
+    C2D_TextBufClear(pageBuf);
+    C2D_TextBufClear(uiBuf);
+    C2D_TextBufClear(barBuf);
+    C2D_TextBufClear(measBuf);
+    C2D_TextBufClear(menuBuf);
+    if (bpar && nboxes > 0) memset(bpar, 0, (size_t)nboxes);
+    if (font) {
+        C2D_FontFree(font);
+        font = NULL;
+    }
 
     SwkbdState s;
     int max_len = (int)(sz > 512 ? 511 : sz - 1);
@@ -1316,8 +1328,10 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
     memset(out, 0, sz);
     SwkbdButton btn = swkbdInputText(&s, out, sz);
 
-    /* アプレット復帰後にVBlank同期と入力状態リセット */
+    /* 3. キーボード終了後にシステムフォントとUIテキストを再構築 */
     gspWaitForVBlank();
+    font = C2D_FontLoadSystem(CFG_REGION_JPN);
+    init_ui();
     hidScanInput();
     ui_dirty = 1;
 
