@@ -14,7 +14,9 @@
 #include "stb_image.h"
 #include "html.h"
 #include "charset.h"
+
 u32 __ctru_heap_size = 48 * 1024 * 1024;
+
 #define W0 440.0f
 #define CANVAS_W 400.0f
 #define CANVAS_H 480.0f
@@ -33,6 +35,7 @@ u32 __ctru_heap_size = 48 * 1024 * 1024;
 
 #define DATA_DIR  "sdmc:/3ds/3dsbrowser"
 #define HIST_FILE "sdmc:/3ds/3dsbrowser/history.txt"
+#define TABS_FILE "sdmc:/3ds/3dsbrowser/tabs.txt"
 
 #define COL_BG    C2D_Color32(255, 255, 255, 255)
 #define COL_TEXT  C2D_Color32(20, 20, 20, 255)
@@ -193,10 +196,87 @@ static float text_w(const char *s, int len, float sz) {
     return w;
 }
 
-/* ---------- 永続履歴ファイル管理 (SDカード) ---------- */
+/* ---------- 永続履歴・タブセッション管理 (SDカード) ---------- */
 static void ensure_data_dir(void) {
     mkdir("sdmc:/3ds", 0777);
     mkdir(DATA_DIR, 0777);
+}
+
+static void save_tabs_file(void) {
+    ensure_data_dir();
+    FILE *fp = fopen(TABS_FILE, "w");
+    if (!fp) return;
+    fprintf(fp, "%d\n", cur_tab);
+    for (int i = 0; i < MAX_TABS; i++) {
+        char clean_title[TITLE_MAX];
+        snprintf(clean_title, sizeof clean_title, "%s", tabs[i].title[0] ? tabs[i].title : "新しいタブ");
+        for (char *p = clean_title; *p; p++) {
+            if (*p == '\t' || *p == '\r' || *p == '\n') *p = ' ';
+        }
+        fprintf(fp, "%d\t%.2f\t%.2f\t%.4f\t%s\t%s\n",
+                tabs[i].used, tabs[i].panx, tabs[i].pany,
+                tabs[i].zoom > 0.1f ? tabs[i].zoom : DEFAULT_ZOOM,
+                clean_title, tabs[i].url);
+    }
+    fclose(fp);
+}
+
+static int load_tabs_file(void) {
+    ensure_data_dir();
+    FILE *fp = fopen(TABS_FILE, "r");
+    if (!fp) return 0;
+
+    char line[URL_MAX + TITLE_MAX + 64];
+    if (!fgets(line, sizeof line, fp)) {
+        fclose(fp);
+        return 0;
+    }
+    int saved_cur = atoi(line);
+    if (saved_cur < 0 || saved_cur >= MAX_TABS) saved_cur = 0;
+
+    int any_used = 0;
+    for (int i = 0; i < MAX_TABS; i++) {
+        memset(&tabs[i], 0, sizeof tabs[i]);
+        tabs[i].zoom = DEFAULT_ZOOM;
+        if (!fgets(line, sizeof line, fp)) continue;
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
+
+        char *p1 = strchr(line, '\t');
+        if (!p1) continue;
+        *p1++ = 0;
+        char *p2 = strchr(p1, '\t');
+        if (!p2) continue;
+        *p2++ = 0;
+        char *p3 = strchr(p2, '\t');
+        if (!p3) continue;
+        *p3++ = 0;
+        char *p4 = strchr(p3, '\t');
+        if (!p4) continue;
+        *p4++ = 0;
+        char *p5 = strchr(p4, '\t');
+        if (!p5) continue;
+        *p5++ = 0;
+
+        tabs[i].used = atoi(line) ? 1 : 0;
+        tabs[i].panx = (float)atof(p1);
+        tabs[i].pany = (float)atof(p2);
+        tabs[i].zoom = (float)atof(p3);
+        if (tabs[i].zoom < 0.1f || tabs[i].zoom > 5.0f) tabs[i].zoom = DEFAULT_ZOOM;
+        snprintf(tabs[i].title, TITLE_MAX, "%s", p4);
+        snprintf(tabs[i].url, URL_MAX, "%s", p5);
+        if (tabs[i].used) any_used = 1;
+    }
+    fclose(fp);
+
+    if (!any_used) return 0;
+    if (!tabs[saved_cur].used) {
+        for (int i = 0; i < MAX_TABS; i++) {
+            if (tabs[i].used) { saved_cur = i; break; }
+        }
+    }
+    cur_tab = saved_cur;
+    return 1;
 }
 
 static void save_history_file(void) {
@@ -654,6 +734,16 @@ static void cleanup_slot(int s) {
     memset(&slots[s], 0, sizeof slots[s]);
 }
 
+static void pause_all_image_slots(void) {
+    for (int s = 0; s < MAX_PARALLEL_CAP; s++) {
+        if (slots[s].active) {
+            int idx = slots[s].img_idx;
+            if (ist && idx >= 0 && idx < nist && ist[idx].st == 3) ist[idx].st = 0;
+            cleanup_slot(s);
+        }
+    }
+}
+
 static void free_images(void) {
     for (int s = 0; s < MAX_PARALLEL_CAP; s++) cleanup_slot(s);
     for (int i = 0; i < nist; i++)
@@ -989,6 +1079,7 @@ static void sync_cur_tab_state(void) {
     tabs[cur_tab].panx = panx;
     tabs[cur_tab].pany = pany;
     tabs[cur_tab].zoom = zoom;
+    save_tabs_file();
 }
 
 static void install_doc(Doc *nd, const char *url) {
@@ -1007,14 +1098,14 @@ static void install_doc(Doc *nd, const char *url) {
 }
 
 static void show_welcome_page(void) {
-    char welcome[820];
+    char welcome[860];
     snprintf(welcome, sizeof welcome,
-        "<h2>3DS Browser v1.1 (%s)</h2>"
+        "<h2>3DS Browser v1.2 (%s)</h2>"
         "<p><b>操作方法:</b> 下画面の上端から下スワイプでURL入力窓が開きます。右下の「≡」からタブ切替・SDカード履歴・設定を開けます。</p>"
         "<p>スライドパッド / 下画面ドラッグ: スクロール<br>"
         "十字キー / ZL・ZR: リンク選択、Aで開く<br>"
         "L / R: 縮小 / 拡大 | X: URL入力 | B: 戻る | Y: 更新<br>"
-        "履歴保存先: <code>sdmc:/3ds/3dsbrowser/history.txt</code></p>",
+        "前回開いていたタブは自動保存され、次回起動時に復元されます。</p>",
         is_new3ds ? "New 3DS 高画質1024px" : "Old 3DS 省メモリ256px");
     Doc nd;
     doc_init(&nd);
@@ -1126,6 +1217,7 @@ static void switch_tab(int idx) {
         if (load_page(u, NULL, 1)) {
             zoom = saved_zm; panx = saved_px; pany = saved_py;
             clamp_pan();
+            sync_cur_tab_state();
             hist_push(cur_url);
         }
     }
@@ -1173,6 +1265,8 @@ static void close_tab(int idx) {
                 break;
             }
         }
+    } else {
+        save_tabs_file();
     }
 }
 
@@ -1185,6 +1279,7 @@ static void go_hist(int target) {
         hpos = target;
         zoom = hist[hpos].zoom; panx = hist[hpos].panx; pany = hist[hpos].pany;
         clamp_pan();
+        sync_cur_tab_state();
     }
 }
 
@@ -1195,15 +1290,38 @@ static void reload_page(void) {
     load_page(u, NULL, 1);
 }
 
-/* ---------- 入力 ---------- */
+/* ---------- 入力 (Arm11クラッシュ防止・安全なswkbd呼び出し) ---------- */
 static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
+    if (!out || sz < 8) return 0;
+
+    /* 並列通信スロットとGPU描画を完全に同期・停止してからアプレットを起動 */
+    pause_all_image_slots();
+    C3D_FrameSync();
+    gspWaitForVBlank();
+
     SwkbdState s;
-    swkbdInit(&s, SWKBD_TYPE_NORMAL, 2, (int)(sz / 4));
-    swkbdSetFeatures(&s, SWKBD_PREDICTIVE_INPUT);
-    swkbdSetHintText(&s, hint);
-    if (init && *init) swkbdSetInitialText(&s, init);
-    out[0] = 0;
-    return swkbdInputText(&s, out, sz) == SWKBD_BUTTON_CONFIRM;
+    int max_len = (int)(sz > 512 ? 511 : sz - 1);
+    swkbdInit(&s, SWKBD_TYPE_NORMAL, 2, max_len);
+    swkbdSetFeatures(&s, SWKBD_PREDICTIVE_INPUT | SWKBD_ALLOW_HOME | SWKBD_ALLOW_RESET | SWKBD_ALLOW_POWER);
+    swkbdSetValidation(&s, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
+    if (hint && *hint) swkbdSetHintText(&s, hint);
+
+    char init_safe[512];
+    init_safe[0] = 0;
+    if (init && *init) {
+        snprintf(init_safe, sizeof init_safe, "%s", init);
+        swkbdSetInitialText(&s, init_safe);
+    }
+
+    memset(out, 0, sz);
+    SwkbdButton btn = swkbdInputText(&s, out, sz);
+
+    /* アプレット復帰後にVBlank同期と入力状態リセット */
+    gspWaitForVBlank();
+    hidScanInput();
+    ui_dirty = 1;
+
+    return btn == SWKBD_BUTTON_CONFIRM;
 }
 
 static void go_input(const char *in) {
@@ -1568,7 +1686,7 @@ static void draw_menu_overlay(void) {
         snprintf(devinfo, sizeof devinfo, "機種判定: %s / 最大解像度: %dpx",
                  is_new3ds ? "New 3DS (804MHz)" : "Old 3DS (268MHz)", max_tex_side);
         draw_menu_text(devinfo, 22.0f, 120.0f, 0.40f, COL_TEXT);
-        draw_menu_text("履歴保存先: sdmc:/3ds/3dsbrowser/", 22.0f, 138.0f, 0.38f, COL_TEXT);
+        draw_menu_text("保存先: sdmc:/3ds/3dsbrowser/ (タブ自動保存)", 22.0f, 138.0f, 0.38f, COL_TEXT);
 
         draw_menu_btn(20.0f, 162.0f, 280.0f, 24.0f, "戻る", COL_BORD);
     }
@@ -1740,10 +1858,32 @@ int main(void) {
     load_history_file();
 
     doc_init(&doc);
-    tabs[0].used = 1;
-    tabs[0].zoom = DEFAULT_ZOOM;
-    cur_tab = 0;
-    show_welcome_page();
+    if (load_tabs_file()) {
+        if (!tabs[cur_tab].url[0]) {
+            show_welcome_page();
+        } else {
+            float saved_px = tabs[cur_tab].panx;
+            float saved_py = tabs[cur_tab].pany;
+            float saved_zm = tabs[cur_tab].zoom > 0.1f ? tabs[cur_tab].zoom : DEFAULT_ZOOM;
+            char u[URL_MAX];
+            snprintf(u, sizeof u, "%s", tabs[cur_tab].url);
+            if (http_ok && load_page(u, NULL, 1)) {
+                zoom = saved_zm;
+                panx = saved_px;
+                pany = saved_py;
+                clamp_pan();
+                sync_cur_tab_state();
+                hist_push(cur_url);
+            } else {
+                show_welcome_page();
+            }
+        }
+    } else {
+        tabs[0].used = 1;
+        tabs[0].zoom = DEFAULT_ZOOM;
+        cur_tab = 0;
+        show_welcome_page();
+    }
 
     if (!http_ok) snprintf(status, sizeof status, "socInit に失敗しました");
 
