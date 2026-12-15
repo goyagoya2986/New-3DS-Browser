@@ -50,7 +50,7 @@ AccessControlInfo:
   PermitMainFunctionArgument: true
   CanShareDeviceMemory    : true
   RunnableOnSleep         : false
-  SpecialMemoryArrange    : true
+  SpecialMemoryArrange    : false
   ResourceLimitCategory   : Application
   SystemCallAccess:
     ArbitrateAddress: 34
