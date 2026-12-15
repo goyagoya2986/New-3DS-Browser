@@ -1290,6 +1290,8 @@ static void reload_page(void) {
     load_page(u, NULL, 1);
 }
 
+static void init_ui(void);
+
 /* ---------- 入力 (Arm11 0x1F4C7800 共有メモリ競合の完全回避) ---------- */
 static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
     if (!out || sz < 8) return 0;
