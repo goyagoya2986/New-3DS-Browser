@@ -1,5 +1,5 @@
 BasicInfo:
-  Title                   : "3DS Browser"
+  Title                   : "New 3DS Browser"
   CompanyCode             : "00"
   ProductCode             : "CTR-P-BRWS"
   ContentType             : Application
@@ -37,7 +37,7 @@ AccessControlInfo:
    - UseCardSpi
   MemoryType              : Application
   HandleTableSize         : 0x200
-  SystemMode              : 96MB
+  SystemMode              : 64MB
   IdealProcessor          : 0
   AffinityMask            : 1
   Priority                : 16
