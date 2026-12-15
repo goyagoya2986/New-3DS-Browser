@@ -14,7 +14,7 @@
 #include "stb_image.h"
 #include "html.h"
 #include "charset.h"
-
+u32 __ctru_heap_size = 48 * 1024 * 1024;
 #define W0 440.0f
 #define CANVAS_W 400.0f
 #define CANVAS_H 480.0f
