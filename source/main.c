@@ -50,6 +50,7 @@ u32 __ctru_heap_size = 48 * 1024 * 1024;
 #define COL_TBP   C2D_Color32(30, 40, 75, 255)
 #define COL_TBTX  C2D_Color32(255, 255, 255, 255)
 #define COL_DANGER C2D_Color32(185, 50, 50, 255)
+#define COL_OK    C2D_Color32(35, 130, 70, 255)
 
 /* ---------- 機種別ハードウェア上限設定 ---------- */
 static bool is_new3ds = false;
@@ -64,7 +65,7 @@ static u32 *soc_buffer;
 static CURL *g_curl;
 static CURLM *g_curlm;
 static C2D_Font font;
-static C2D_TextBuf pageBuf, uiBuf, barBuf, measBuf, menuBuf;
+static C2D_TextBuf pageBuf, uiBuf, barBuf, measBuf, menuBuf, kbdBuf;
 static C3D_RenderTarget *topT, *botT;
 
 static Doc doc;
@@ -148,6 +149,10 @@ static ImgSlot slots[MAX_PARALLEL_CAP];
 typedef struct { char url[URL_MAX]; float panx, pany, zoom; } Hist;
 static Hist hist[HIST_MAX];
 static int hcount, hpos = -1;
+
+/* 前方宣言 */
+static void draw_page(int bottom);
+static void shorten(char *dst, size_t dsz, const char *src, int maxchars);
 
 /* ---------- 文字 ---------- */
 static const char *parse_line(C2D_Text *t, C2D_TextBuf b, const char *s) {
@@ -734,16 +739,6 @@ static void cleanup_slot(int s) {
     memset(&slots[s], 0, sizeof slots[s]);
 }
 
-static void pause_all_image_slots(void) {
-    for (int s = 0; s < MAX_PARALLEL_CAP; s++) {
-        if (slots[s].active) {
-            int idx = slots[s].img_idx;
-            if (ist && idx >= 0 && idx < nist && ist[idx].st == 3) ist[idx].st = 0;
-            cleanup_slot(s);
-        }
-    }
-}
-
 static void free_images(void) {
     for (int s = 0; s < MAX_PARALLEL_CAP; s++) cleanup_slot(s);
     for (int i = 0; i < nist; i++)
@@ -1100,8 +1095,8 @@ static void install_doc(Doc *nd, const char *url) {
 static void show_welcome_page(void) {
     char welcome[860];
     snprintf(welcome, sizeof welcome,
-        "<h2>3DS Browser v1.2 (%s)</h2>"
-        "<p><b>操作方法:</b> 下画面の上端から下スワイプでURL入力窓が開きます。右下の「≡」からタブ切替・SDカード履歴・設定を開けます。</p>"
+        "<h2>3DS Browser v1.4 (%s)</h2>"
+        "<p><b>操作方法:</b> 下画面の上端から下スワイプ、または「URL」ボタンで予測変換・ローマ字対応キーボードが開きます。右下の「≡」からタブ切替・SDカード履歴・設定を開けます。</p>"
         "<p>スライドパッド / 下画面ドラッグ: スクロール<br>"
         "十字キー / ZL・ZR: リンク選択、Aで開く<br>"
         "L / R: 縮小 / 拡大 | X: URL入力 | B: 戻る | Y: 更新<br>"
@@ -1290,54 +1285,407 @@ static void reload_page(void) {
     load_page(u, NULL, 1);
 }
 
-static void init_ui(void);
+/* ---------- 自前タッチキーボード (予測変換・ローマ字日本語入力対応) ---------- */
+static const char *kbd_rows_lower[4] = {
+    "1234567890",
+    "qwertyuiop",
+    "asdfghjkl-",
+    "zxcvbnm./_"
+};
+static const char *kbd_rows_upper[4] = {
+    "!@#$%^&*()",
+    "QWERTYUIOP",
+    "ASDFGHJKL:",
+    "ZXCVBNM?=&"
+};
 
-/* ---------- 入力 (Arm11 0x1F4C7800 共有メモリ競合の完全回避) ---------- */
+/* 頻出サイト・検索ワード内蔵辞書 */
+static const char *builtin_dict[] = {
+    "google.com", "youtube.com", "ja.wikipedia.org", "yahoo.co.jp",
+    "x.com", "github.com", "nicovideo.jp", "amazon.co.jp",
+    "rakuten.co.jp", "nhk.or.jp", "weather.yahoo.co.jp", "gbatemp.net",
+    "https://", "http://", ".co.jp", ".ne.jp", ".org"
+};
+#define N_BUILTIN_DICT ((int)(sizeof builtin_dict / sizeof builtin_dict[0]))
+
+/* ローマ字→ひらがな変換テーブル */
+typedef struct { const char *rom; const char *hira; } RomajiMap;
+static const RomajiMap romaji_table[] = {
+    {"ltsu","っ"},{"xtsu","っ"},{"lya","ゃ"},{"lyu","ゅ"},{"lyo","ょ"},{"xya","ゃ"},{"xyu","ゅ"},{"xyo","ょ"},
+    {"kya","きゃ"},{"kyu","きゅ"},{"kyo","きょ"},{"sha","しゃ"},{"shu","しゅ"},{"sho","しょ"},
+    {"sya","しゃ"},{"syu","しゅ"},{"syo","しょ"},{"cha","ちゃ"},{"chu","ちゅ"},{"cho","ちょ"},
+    {"tya","ちゃ"},{"tyu","ちゅ"},{"tyo","ちょ"},{"nya","にゃ"},{"nyu","にゅ"},{"nyo","にょ"},
+    {"hya","ひゃ"},{"hyu","ひゅ"},{"hyo","ひょ"},{"mya","みゃ"},{"myu","みゅ"},{"myo","みょ"},
+    {"rya","りゃ"},{"ryu","りゅ"},{"ryo","りょ"},{"gya","ぎゃ"},{"gyu","ぎゅ"},{"gyo","ぎょ"},
+    {"ja","じゃ"},{"ju","じゅ"},{"jo","じょ"},{"jya","じゃ"},{"jyu","じゅ"},{"jyo","じょ"},
+    {"bya","びゃ"},{"byu","びゅ"},{"byo","びょ"},{"pya","ぴゃ"},{"pyu","ぴゅ"},{"pyo","ぴょ"},
+    {"shi","し"},{"chi","ち"},{"tsu","つ"},{"fu","ふ"},{"ji","じ"},
+    {"ka","か"},{"ki","き"},{"ku","く"},{"ke","け"},{"ko","こ"},
+    {"sa","さ"},{"si","し"},{"su","す"},{"se","せ"},{"so","そ"},
+    {"ta","た"},{"ti","ち"},{"tu","つ"},{"te","て"},{"to","と"},
+    {"na","な"},{"ni","に"},{"nu","ぬ"},{"ne","ね"},{"no","の"},
+    {"ha","は"},{"hi","ひ"},{"hu","ふ"},{"he","へ"},{"ho","ほ"},
+    {"ma","ま"},{"mi","み"},{"mu","む"},{"me","め"},{"mo","も"},
+    {"ya","や"},{"yu","ゆ"},{"yo","よ"},
+    {"ra","ら"},{"ri","り"},{"ru","る"},{"re","れ"},{"ro","ろ"},
+    {"wa","わ"},{"wo","を"},{"nn","ん"},
+    {"ga","が"},{"gi","ぎ"},{"gu","ぐ"},{"ge","げ"},{"go","ご"},
+    {"za","ざ"},{"zi","じ"},{"zu","ず"},{"ze","ぜ"},{"zo","ぞ"},
+    {"da","だ"},{"di","ぢ"},{"du","づ"},{"de","で"},{"do","ど"},
+    {"ba","ば"},{"bi","び"},{"bu","ぶ"},{"be","べ"},{"bo","ぼ"},
+    {"pa","ぱ"},{"pi","ぴ"},{"pu","ぷ"},{"pe","ぺ"},{"po","ぽ"},
+    {"la","ぁ"},{"li","ぃ"},{"lu","ぅ"},{"le","ぇ"},{"lo","ぉ"},
+    {"xa","ぁ"},{"xi","ぃ"},{"xu","ぅ"},{"xe","ぇ"},{"xo","ぉ"},
+    {"a","あ"},{"i","い"},{"u","う"},{"e","え"},{"o","お"},
+    {"-","ー"},{".","。"},{",","、"}
+};
+#define N_ROMAJI ((int)(sizeof romaji_table / sizeof romaji_table[0]))
+
+static void kbd_append_str(char *buf, size_t sz, const char *add) {
+    size_t cur = strlen(buf);
+    size_t alen = strlen(add);
+    if (cur + alen < sz) memcpy(buf + cur, add, alen + 1);
+}
+
+static void kbd_backspace(char *buf) {
+    size_t l = strlen(buf);
+    while (l > 0) {
+        unsigned char c = (unsigned char)buf[l - 1];
+        buf[--l] = 0;
+        if ((c & 0xC0) != 0x80) break;
+    }
+}
+
+/* 末尾のローマ字をひらがなに逐次変換 */
+static void kbd_apply_romaji(char *buf, size_t sz) {
+    size_t l = strlen(buf);
+    if (l == 0) return;
+
+    size_t start = l;
+    while (start > 0) {
+        unsigned char c = (unsigned char)buf[start - 1];
+        if ((c >= 'a' && c <= 'z') || c == '-' || c == '.' || c == ',') start--;
+        else break;
+    }
+    const char *tail = buf + start;
+    size_t tlen = l - start;
+    if (tlen == 0) return;
+
+    /* 促音「っ」判定 (子音2連続, nn以外) */
+    if (tlen >= 2 && tail[0] == tail[1] && tail[0] >= 'a' && tail[0] <= 'z' &&
+        tail[0] != 'a' && tail[0] != 'i' && tail[0] != 'u' && tail[0] != 'e' && tail[0] != 'o' && tail[0] != 'n') {
+        char rest[32];
+        snprintf(rest, sizeof rest, "%s", tail + 1);
+        buf[start] = 0;
+        kbd_append_str(buf, sz, "っ");
+        kbd_append_str(buf, sz, rest);
+        return;
+    }
+
+    /* 単独 'n' の次が母音・y・n以外なら「ん」に確定 */
+    if (tlen >= 2 && tail[0] == 'n' && tail[1] != 'a' && tail[1] != 'i' &&
+        tail[1] != 'u' && tail[1] != 'e' && tail[1] != 'o' && tail[1] != 'y' && tail[1] != 'n') {
+        char rest[32];
+        snprintf(rest, sizeof rest, "%s", tail + 1);
+        buf[start] = 0;
+        kbd_append_str(buf, sz, "ん");
+        kbd_append_str(buf, sz, rest);
+        start = strlen(buf) - strlen(rest);
+        tail = buf + start;
+        tlen = strlen(tail);
+    }
+
+    for (int i = 0; i < N_ROMAJI; i++) {
+        if (strcmp(tail, romaji_table[i].rom) == 0) {
+            buf[start] = 0;
+            kbd_append_str(buf, sz, romaji_table[i].hira);
+            return;
+        }
+    }
+}
+
+/* ローカル履歴＆辞書から最大3件の予測候補を生成 */
+static int build_local_candidates(const char *query, char cands[3][96]) {
+    int count = 0;
+    if (!query || !query[0]) {
+        strcpy(cands[0], "google.com");
+        strcpy(cands[1], "youtube.com");
+        strcpy(cands[2], "yahoo.co.jp");
+        return 3;
+    }
+
+    /* 1. 保存された閲覧履歴から一致するURL/タイトルを優先検索 */
+    for (int i = 0; i < n_saved_hist && count < 3; i++) {
+        const char *u = saved_hist[i].url;
+        if (strncmp(u, "https://", 8) == 0) u += 8;
+        else if (strncmp(u, "http://", 7) == 0) u += 7;
+        if (strncasecmp(u, query, strlen(query)) == 0 || has_ci(saved_hist[i].title, query)) {
+            int dup = 0;
+            for (int k = 0; k < count; k++) if (strcmp(cands[k], u) == 0) dup = 1;
+            if (!dup) {
+                snprintf(cands[count++], 96, "%s", u);
+            }
+        }
+    }
+
+    /* 2. 内蔵辞書から前方一致補完 */
+    for (int i = 0; i < N_BUILTIN_DICT && count < 3; i++) {
+        if (strncasecmp(builtin_dict[i], query, strlen(query)) == 0) {
+            int dup = 0;
+            for (int k = 0; k < count; k++) if (strcmp(cands[k], builtin_dict[i]) == 0) dup = 1;
+            if (!dup) {
+                snprintf(cands[count++], 96, "%s", builtin_dict[i]);
+            }
+        }
+    }
+    return count;
+}
+
+/* Google日本語変換APIから漢字・予測候補を最大3件取得 (オンライン時) */
+static int fetch_jp_candidates(const char *hiragana, char cands[3][96]) {
+    if (!hiragana || !hiragana[0] || !g_curl) return 0;
+
+    char q[384];
+    size_t k = 0;
+    for (const char *p = hiragana; *p && k + 4 < sizeof q; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (isalnum(c) || c == '-' || c == '_' || c == '.') q[k++] = (char)c;
+        else k += (size_t)snprintf(q + k, 4, "%%%02X", c);
+    }
+    q[k] = 0;
+
+    char url[512];
+    snprintf(url, sizeof url, "http://www.google.com/transliterate?langpair=ja-Hira%%7Cja&text=%s", q);
+
+    Buf raw = {0};
+    char ctype[64], fin[256];
+    if (!fetch(url, NULL, 16384, &raw, ctype, sizeof ctype, fin, sizeof fin, NULL) || !raw.d) {
+        free(raw.d);
+        return 0;
+    }
+
+    int cnt = 0;
+    const char *p = strstr(raw.d, ",[");
+    if (p) {
+        p += 2;
+        while (*p && *p != ']' && cnt < 3) {
+            const char *s = strchr(p, '"');
+            if (!s) break;
+            s++;
+            const char *e = strchr(s, '"');
+            if (!e) break;
+            size_t len = (size_t)(e - s);
+            if (len > 0 && len < 95) {
+                memcpy(cands[cnt], s, len);
+                cands[cnt][len] = 0;
+                cnt++;
+            }
+            p = e + 1;
+        }
+    }
+    free(raw.d);
+    return cnt;
+}
+
+static void draw_kbd_rect_btn(float x, float y, float w, float h, const char *label, u32 bg, u32 fg, float scale) {
+    C2D_DrawRectSolid(x, y, 0.0f, w, h, bg);
+    C2D_DrawRectSolid(x, y, 0.0f, w, 1.0f, COL_BORD);
+    C2D_DrawRectSolid(x, y + h - 1.0f, 0.0f, w, 1.0f, COL_BORD);
+    C2D_DrawRectSolid(x, y, 0.0f, 1.0f, h, COL_BORD);
+    C2D_DrawRectSolid(x + w - 1.0f, y, 0.0f, 1.0f, h, COL_BORD);
+    C2D_Text t;
+    if (parse_line(&t, kbdBuf, label)) {
+        C2D_TextOptimize(&t);
+        float tw = 0, th = 0;
+        C2D_TextGetDimensions(&t, scale, scale, &tw, &th);
+        C2D_DrawText(&t, C2D_WithColor, x + (w - tw) / 2.0f, y + (h - th) / 2.0f, 0.0f, scale, scale, fg);
+    }
+}
+
 static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
     if (!out || sz < 8) return 0;
 
-    /* 1. 通信とGPU描画を完全停止 */
-    pause_all_image_slots();
-    C3D_FrameSync();
-    gspWaitForVBlank();
+    char buf[512];
+    buf[0] = 0;
+    if (init && *init) snprintf(buf, sizeof buf, "%s", init);
 
-    /* 2. システムフォントの共有メモリ(0x1F4C7800帯)を一旦アンマップしてswkbdと競合させない */
-    C2D_TextBufClear(pageBuf);
-    C2D_TextBufClear(uiBuf);
-    C2D_TextBufClear(barBuf);
-    C2D_TextBufClear(measBuf);
-    C2D_TextBufClear(menuBuf);
-    if (bpar && nboxes > 0) memset(bpar, 0, (size_t)nboxes);
-    if (font) {
-        C2D_FontFree(font);
-        font = NULL;
+    /* 0:英小文字, 1:英大文字/記号, 2:かな(ローマ字入力) */
+    int input_mode = 0;
+    int result = 0;
+    int prev_touch = 0;
+    char cands[3][96];
+    int n_cands = build_local_candidates(buf, cands);
+
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 kd = hidKeysDown();
+        u32 kh = hidKeysHeld();
+
+        if (kd & KEY_A) { result = 1; break; }
+        if (kd & KEY_B) { result = 0; break; }
+        if (kd & KEY_Y) {
+            kbd_backspace(buf);
+            n_cands = build_local_candidates(buf, cands);
+        }
+        if (kd & KEY_X) {
+            input_mode = (input_mode + 1) % 3;
+        }
+        if ((kd & KEY_R) && buf[0]) {
+            int fetched = fetch_jp_candidates(buf, cands);
+            if (fetched > 0) n_cands = fetched;
+        }
+
+        if ((kd & KEY_TOUCH) || ((kh & KEY_TOUCH) && !prev_touch)) {
+            touchPosition tp;
+            hidTouchRead(&tp);
+            int px = tp.px, py = tp.py;
+
+            /* 1段目: 予測変換候補バー (y: 42..64) */
+            if (py >= 42 && py <= 64 && n_cands > 0) {
+                int idx = (px - 4) / 104;
+                if (idx >= 0 && idx < n_cands) {
+                    snprintf(buf, sizeof buf, "%s", cands[idx]);
+                    n_cands = build_local_candidates(buf, cands);
+                }
+            }
+            /* 2段目: URL補助 & 漢字変換・削除キー (y: 66..88) */
+            else if (py >= 66 && py <= 88) {
+                if (px >= 4 && px < 64) {
+                    kbd_append_str(buf, sizeof buf, "https://");
+                    n_cands = build_local_candidates(buf, cands);
+                } else if (px >= 66 && px < 108) {
+                    kbd_append_str(buf, sizeof buf, ".com");
+                    n_cands = build_local_candidates(buf, cands);
+                } else if (px >= 110 && px < 146) {
+                    kbd_append_str(buf, sizeof buf, ".jp");
+                    n_cands = build_local_candidates(buf, cands);
+                } else if (px >= 148 && px < 216) {
+                    int fetched = fetch_jp_candidates(buf, cands);
+                    if (fetched > 0) n_cands = fetched;
+                } else if (px >= 218 && px < 268) {
+                    kbd_backspace(buf);
+                    n_cands = build_local_candidates(buf, cands);
+                } else if (px >= 270 && px <= 316) {
+                    buf[0] = 0;
+                    n_cands = build_local_candidates(buf, cands);
+                }
+            }
+            /* 3〜6段目: 10列キーボード (y: 91..203, 各段高さ28px) */
+            else if (py >= 91 && py < 203 && px >= 5 && px < 315) {
+                int row = (py - 91) / 28;
+                int col = (px - 5) / 31;
+                if (row >= 0 && row < 4 && col >= 0 && col < 10) {
+                    const char *rstr = (input_mode == 1) ? kbd_rows_upper[row] : kbd_rows_lower[row];
+                    char ch[2] = { rstr[col], 0 };
+                    kbd_append_str(buf, sizeof buf, ch);
+                    if (input_mode == 2) kbd_apply_romaji(buf, sizeof buf);
+                    n_cands = build_local_candidates(buf, cands);
+                }
+            }
+            /* 7段目: 最下段コントロールバー (y: 206..236) */
+            else if (py >= 206 && py <= 236) {
+                if (px >= 4 && px < 80) {
+                    input_mode = (input_mode + 1) % 3;
+                } else if (px >= 84 && px < 156) {
+                    kbd_append_str(buf, sizeof buf, " ");
+                } else if (px >= 160 && px < 236) {
+                    result = 0;
+                    break;
+                } else if (px >= 240 && px <= 316) {
+                    result = 1;
+                    break;
+                }
+            }
+        }
+        prev_touch = (kh & KEY_TOUCH) ? 1 : 0;
+
+        /* 描画フレーム */
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+
+        C2D_TargetClear(topT, COL_BG);
+        C2D_SceneBegin(topT);
+        draw_page(0);
+
+        C2D_TargetClear(botT, C2D_Color32(236, 240, 248, 255));
+        C2D_SceneBegin(botT);
+        C2D_TextBufClear(kbdBuf);
+
+        /* ガイドバー (y: 0..15) */
+        C2D_DrawRectSolid(0.0f, 0.0f, 0.0f, 320.0f, 15.0f, COL_TB);
+        {
+            C2D_Text ht;
+            const char *hstr = (hint && *hint) ? hint : "入力 (A:確定 / B:中止 / R:漢字変換)";
+            if (parse_line(&ht, kbdBuf, hstr)) {
+                C2D_TextOptimize(&ht);
+                C2D_DrawText(&ht, C2D_WithColor, 6.0f, 1.0f, 0.0f, 0.36f, 0.36f, COL_TBTX);
+            }
+        }
+
+        /* テキスト入力欄 (y: 17..39) */
+        C2D_DrawRectSolid(4.0f, 17.0f, 0.0f, 312.0f, 22.0f, COL_BORD);
+        C2D_DrawRectSolid(5.0f, 18.0f, 0.0f, 310.0f, 20.0f, COL_FIELD);
+        {
+            char disp[80];
+            size_t blen = strlen(buf);
+            const char *tail = buf;
+            if (blen > 36) tail = buf + (blen - 36);
+            snprintf(disp, sizeof disp, "%s_", tail);
+            C2D_Text it;
+            if (parse_line(&it, kbdBuf, disp)) {
+                C2D_TextOptimize(&it);
+                C2D_DrawText(&it, C2D_WithColor, 8.0f, 21.0f, 0.0f, 0.44f, 0.44f, COL_TEXT);
+            }
+        }
+
+        /* 予測変換候補バー (y: 42..64) */
+        for (int c = 0; c < 3; c++) {
+            float cx = 4.0f + c * 104.0f;
+            if (c < n_cands) {
+                char short_c[24];
+                shorten(short_c, sizeof short_c, cands[c], 11);
+                draw_kbd_rect_btn(cx, 42.0f, 102.0f, 22.0f, short_c, C2D_Color32(255, 250, 220, 255), COL_LINK, 0.38f);
+            } else {
+                C2D_DrawRectSolid(cx, 42.0f, 0.0f, 102.0f, 22.0f, C2D_Color32(224, 228, 236, 255));
+            }
+        }
+
+        /* 補助スニペット & 変換・削除キー (y: 66..88) */
+        draw_kbd_rect_btn(4.0f,   66.0f, 60.0f, 22.0f, "https://", COL_BTNBG, COL_TEXT, 0.36f);
+        draw_kbd_rect_btn(66.0f,  66.0f, 42.0f, 22.0f, ".com",     COL_BTNBG, COL_TEXT, 0.36f);
+        draw_kbd_rect_btn(110.0f, 66.0f, 36.0f, 22.0f, ".jp",      COL_BTNBG, COL_TEXT, 0.36f);
+        draw_kbd_rect_btn(148.0f, 66.0f, 68.0f, 22.0f, "漢字変換", COL_TB,    COL_TBTX, 0.36f);
+        draw_kbd_rect_btn(218.0f, 66.0f, 50.0f, 22.0f, "1字消",    COL_TB,    COL_TBTX, 0.36f);
+        draw_kbd_rect_btn(270.0f, 66.0f, 46.0f, 22.0f, "全消",     COL_DANGER,COL_TBTX, 0.36f);
+
+        /* 10列x4段 キー本体 (y: 91..203) */
+        for (int r = 0; r < 4; r++) {
+            const char *rstr = (input_mode == 1) ? kbd_rows_upper[r] : kbd_rows_lower[r];
+            for (int c = 0; c < 10; c++) {
+                char klabel[2] = { rstr[c], 0 };
+                float kx = 5.0f + c * 31.0f;
+                float ky = 91.0f + r * 28.0f;
+                draw_kbd_rect_btn(kx, ky, 30.0f, 26.0f, klabel, COL_FIELD, COL_TEXT, 0.48f);
+            }
+        }
+
+        /* 最下段コントロールバー (y: 206..236) */
+        const char *mode_lbl = (input_mode == 0) ? "モード:英小" : (input_mode == 1) ? "モード:記号" : "モード:かな";
+        draw_kbd_rect_btn(4.0f,   206.0f, 76.0f, 30.0f, mode_lbl, COL_TB,    COL_TBTX, 0.38f);
+        draw_kbd_rect_btn(84.0f,  206.0f, 72.0f, 30.0f, "空白",   COL_BTNBG, COL_TEXT, 0.42f);
+        draw_kbd_rect_btn(160.0f, 206.0f, 76.0f, 30.0f, "中止(B)", COL_BORD,  COL_TBTX, 0.42f);
+        draw_kbd_rect_btn(240.0f, 206.0f, 76.0f, 30.0f, "確定(A)", COL_OK,    COL_TBTX, 0.42f);
+
+        C3D_FrameEnd(0);
     }
 
-    SwkbdState s;
-    int max_len = (int)(sz > 512 ? 511 : sz - 1);
-    swkbdInit(&s, SWKBD_TYPE_NORMAL, 2, max_len);
-    swkbdSetFeatures(&s, SWKBD_PREDICTIVE_INPUT | SWKBD_ALLOW_HOME | SWKBD_ALLOW_RESET | SWKBD_ALLOW_POWER);
-    swkbdSetValidation(&s, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
-    if (hint && *hint) swkbdSetHintText(&s, hint);
-
-    char init_safe[512];
-    init_safe[0] = 0;
-    if (init && *init) {
-        snprintf(init_safe, sizeof init_safe, "%s", init);
-        swkbdSetInitialText(&s, init_safe);
-    }
-
-    memset(out, 0, sz);
-    SwkbdButton btn = swkbdInputText(&s, out, sz);
-
-    /* 3. キーボード終了後にシステムフォントとUIテキストを再構築 */
-    gspWaitForVBlank();
-    font = C2D_FontLoadSystem(CFG_REGION_JPN);
-    init_ui();
     hidScanInput();
     ui_dirty = 1;
 
-    return btn == SWKBD_BUTTON_CONFIRM;
+    if (result && buf[0]) {
+        snprintf(out, sz, "%s", buf);
+        return 1;
+    }
+    return 0;
 }
 
 static void go_input(const char *in) {
@@ -1860,6 +2208,7 @@ int main(void) {
     barBuf = C2D_TextBufNew(512);
     measBuf = C2D_TextBufNew(64);
     menuBuf = C2D_TextBufNew(2048);
+    kbdBuf = C2D_TextBufNew(2048);
     for (int i = 0; i < 0x10000; i++) cpw[i] = -1.0f;
 
     {
@@ -1997,6 +2346,7 @@ int main(void) {
     C2D_TextBufDelete(barBuf);
     C2D_TextBufDelete(measBuf);
     C2D_TextBufDelete(menuBuf);
+    C2D_TextBufDelete(kbdBuf);
     if (font) C2D_FontFree(font);
     if (g_curlm) curl_multi_cleanup(g_curlm);
     if (g_curl) curl_easy_cleanup(g_curl);
