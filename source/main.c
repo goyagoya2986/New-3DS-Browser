@@ -892,10 +892,9 @@ static void decode_downloaded_image(int i, Buf *raw, const char *ct, long code) 
     size_t need_bytes = (size_t)tw * th * 2;
     evict_far_images(need_bytes);
 
-    if (tex_total + need_bytes > max_tex_total || !C3D_TexInit(&s->tex, (u16)tw, (u16)th, GPU_RGBA5551)) {
-        /* 他の画像をすべて退避しても入らない巨大画像のみエラー扱い */
-        s->st = (tex_total == 0) ? 2 : 0;
-        if (tex_total == 0) snprintf(last_img_err, sizeof last_img_err, "VRAM単体超過(%ux%u)", tw, th);
+   if (tex_total + need_bytes > max_tex_total || !C3D_TexInit(&s->tex, (u16)tw, (u16)th, GPU_RGBA5551)) {
+        s->st = 0;
+        snprintf(last_img_err, sizeof last_img_err, "VRAM待機(%ux%u)", tw, th);
         free(scaled);
         if (px) { if (is_webp) WebPFree(px); else stbi_image_free(px); }
         return;
@@ -2180,13 +2179,13 @@ int main(void) {
     osSetSpeedupEnable(true);
     APT_CheckNew3DS(&is_new3ds);
     if (is_new3ds) {
-        max_tex_side = 1024;
-        max_tex_total = 24 * 1024 * 1024;
+        max_tex_side = 513;
+        max_tex_total = 4 * 1024 * 1024;
         max_img_pixels = 4000000LL;
         max_parallel_imgs = 3;
     } else {
         max_tex_side = 256;
-        max_tex_total = 4 * 1024 * 1024;
+        max_tex_total = 3 * 1024 * 1024;
         max_img_pixels = 1200000LL;
         max_parallel_imgs = 1;
     }
