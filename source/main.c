@@ -813,13 +813,13 @@ static void evict_far_images(size_t need_bytes) {
     float cy = pany + CANVAS_H * 0.5f;
     while (tex_total + need_bytes > max_tex_total) {
         int far_idx = -1;
-        float far_dist = 0.0f;
+        float far_dist = -1.0f;
 
         for (int i = 0; i < nist; i++) {
             if (ist[i].st != 1) continue;
             float y = imgy && imgy[i] >= 0 ? imgy[i] * zoom : 0.0f;
             float d = fabsf(y - cy);
-            if (d > CANVAS_H * 0.8f && d > far_dist) {
+            if (d > far_dist) {
                 far_dist = d;
                 far_idx = i;
             }
@@ -833,7 +833,6 @@ static void evict_far_images(size_t need_bytes) {
         else tex_total = 0;
     }
 }
-
 static void decode_downloaded_image(int i, Buf *raw, const char *ct, long code) {
     ImgSt *s = &ist[i];
     s->st = 2;
@@ -894,7 +893,9 @@ static void decode_downloaded_image(int i, Buf *raw, const char *ct, long code) 
     evict_far_images(need_bytes);
 
     if (tex_total + need_bytes > max_tex_total || !C3D_TexInit(&s->tex, (u16)tw, (u16)th, GPU_RGBA5551)) {
-        snprintf(last_img_err, sizeof last_img_err, "VRAM上限(%ux%u)", tw, th);
+        /* 他の画像をすべて退避しても入らない巨大画像のみエラー扱い */
+        s->st = (tex_total == 0) ? 2 : 0;
+        if (tex_total == 0) snprintf(last_img_err, sizeof last_img_err, "VRAM単体超過(%ux%u)", tw, th);
         free(scaled);
         if (px) { if (is_webp) WebPFree(px); else stbi_image_free(px); }
         return;
