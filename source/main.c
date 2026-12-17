@@ -58,6 +58,15 @@ static int max_tex_side = 256;
 static size_t max_tex_total = 4 * 1024 * 1024;
 static long long max_img_pixels = 1200000LL;
 static int max_parallel_imgs = 1;
+
+/* ---------- 拡張メモリモード (スマブラForなどと同じ「システム再起動」方式) ----------
+ * CIA の ExHeader の SystemMode(app.rsf)で拡張メモリを要求し、
+ * NS(ns:s) の RebootToTitle で本体を再起動して、そのモードで自分自身を起動し直す。 */
+#define SELF_TITLE_ID   0x000400000F432100ULL   /* app.rsf: UniqueId 0x0F4321 */
+#define EXT_MEM_MIN     (80u * 1024u * 1024u)   /* これ以上なら拡張モードで動作中とみなす */
+static unsigned app_mem_bytes = 0;
+static bool ext_mem_active = false;
+static void reboot_into_extended_mode(void);
 static int enable_images = 1;
 
 /* ---------- グローバル ---------- */
@@ -2040,19 +2049,25 @@ static void draw_menu_overlay(void) {
     } else if (menu_mode == MENU_SETTINGS) {
         char elbl[64];
         snprintf(elbl, sizeof elbl, "検索エンジン: %s (タップで切替)", engines[engine].name);
-        draw_menu_btn(20.0f, 40.0f, 280.0f, 30.0f, elbl, COL_TB);
+        draw_menu_btn(20.0f, 40.0f, 280.0f, 26.0f, elbl, COL_TB);
 
         char ilbl[64];
         snprintf(ilbl, sizeof ilbl, "画像の自動読み込み: %s", enable_images ? "ON (有効)" : "OFF (テキストのみ)");
-        draw_menu_btn(20.0f, 78.0f, 280.0f, 30.0f, ilbl, enable_images ? COL_TB : COL_BORD);
+        draw_menu_btn(20.0f, 70.0f, 280.0f, 26.0f, ilbl, enable_images ? COL_TB : COL_BORD);
+
+        char mlbl[64];
+        if (is_new3ds) snprintf(mlbl, sizeof mlbl, "拡張メモリ再起動: New 3DS では不要");
+        else if (ext_mem_active) snprintf(mlbl, sizeof mlbl, "拡張メモリ: 有効 (%uMB)", app_mem_bytes >> 20);
+        else snprintf(mlbl, sizeof mlbl, "拡張メモリモードで再起動 (今 %uMB)", app_mem_bytes >> 20);
+        draw_menu_btn(20.0f, 100.0f, 280.0f, 26.0f, mlbl, (is_new3ds || ext_mem_active) ? COL_BORD : COL_OK);
 
         char devinfo[80];
         snprintf(devinfo, sizeof devinfo, "機種判定: %s / 最大解像度: %dpx",
                  is_new3ds ? "New 3DS (804MHz)" : "Old 3DS (268MHz)", max_tex_side);
-        draw_menu_text(devinfo, 22.0f, 120.0f, 0.40f, COL_TEXT);
-        draw_menu_text("保存先: sdmc:/3ds/3dsbrowser/ (タブ自動保存)", 22.0f, 138.0f, 0.38f, COL_TEXT);
+        draw_menu_text(devinfo, 22.0f, 134.0f, 0.40f, COL_TEXT);
+        draw_menu_text("保存先: sdmc:/3ds/3dsbrowser/ (タブ自動保存)", 22.0f, 150.0f, 0.38f, COL_TEXT);
 
-        draw_menu_btn(20.0f, 162.0f, 280.0f, 24.0f, "戻る", COL_BORD);
+        draw_menu_btn(20.0f, 166.0f, 280.0f, 22.0f, "戻る", COL_BORD);
     }
 }
 
@@ -2111,13 +2126,13 @@ static int handle_menu_touch(int px, int py) {
         }
     } else if (menu_mode == MENU_SETTINGS) {
         if (px >= 20 && px <= 300) {
-            if (py >= 40 && py <= 70) {
+            if (py >= 40 && py <= 66) {
                 engine = (engine + 1) % N_ENGINES;
                 snprintf(status, sizeof status, "検索エンジン: %s", engines[engine].name);
                 ui_dirty = 1;
                 return 1;
             }
-            if (py >= 78 && py <= 108) {
+            if (py >= 70 && py <= 96) {
                 enable_images = !enable_images;
                 if (!enable_images) free_images();
                 relayout_keep();
@@ -2125,7 +2140,12 @@ static int handle_menu_touch(int px, int py) {
                 ui_dirty = 1;
                 return 1;
             }
-            if (py >= 162 && py <= 186) {
+            if (py >= 100 && py <= 126) {
+                menu_mode = MENU_NONE;
+                reboot_into_extended_mode();
+                return 1;
+            }
+            if (py >= 166 && py <= 188) {
                 menu_mode = MENU_MAIN;
                 return 1;
             }
@@ -2174,6 +2194,46 @@ static void do_action(int id) {
     }
 }
 
+/* ---------- 拡張メモリ再起動 ---------- */
+static void detect_memory_mode(void) {
+    app_mem_bytes = (unsigned)osGetMemRegionSize(MEMREGION_APPLICATION);
+    ext_mem_active = app_mem_bytes >= EXT_MEM_MIN;
+}
+
+/* SDにCIAとして自分がインストールされているか */
+static bool self_installed_on_sd(void) {
+    bool ok = false;
+    if (R_FAILED(amInit())) return false;
+    AM_TitleEntry te;
+    u64 tid = SELF_TITLE_ID;
+    if (R_SUCCEEDED(AM_GetTitleInfo(MEDIATYPE_SD, 1, &tid, &te))) ok = true;
+    amExit();
+    return ok;
+}
+
+/* 本体を再起動して拡張メモリモードで自分を起動する。成功すれば戻らない */
+static void reboot_into_extended_mode(void) {
+    if (is_new3ds) { snprintf(status, sizeof status, "New 3DS では不要です"); ui_dirty = 1; return; }
+    if (ext_mem_active) { snprintf(status, sizeof status, "すでに拡張メモリモードです"); ui_dirty = 1; return; }
+    if (!self_installed_on_sd()) {
+        snprintf(status, sizeof status, "CIAとして未インストールです(.3dsxでは再起動不可)");
+        ui_dirty = 1;
+        return;
+    }
+    save_view();
+    save_tabs_file();
+    if (R_FAILED(nsInit())) {
+        snprintf(status, sizeof status, "ns:s に接続できません");
+        ui_dirty = 1;
+        return;
+    }
+    Result rc = NS_RebootToTitle(MEDIATYPE_SD, SELF_TITLE_ID);
+    nsExit();
+    /* 成功時はここに戻らず本体が再起動する */
+    snprintf(status, sizeof status, "再起動に失敗しました (0x%08lX)", (unsigned long)rc);
+    ui_dirty = 1;
+}
+
 /* ---------- メイン ---------- */
 int main(void) {
     osSetSpeedupEnable(true);
@@ -2188,6 +2248,14 @@ int main(void) {
         max_tex_total = 3 * 1024 * 1024;
         max_img_pixels = 1200000LL;
         max_parallel_imgs = 1;
+    }
+    detect_memory_mode();
+    if (!is_new3ds && ext_mem_active) {
+        /* Old 3DS 拡張メモリモード: 余った分をテクスチャ/並列読み込みに回す */
+        max_tex_side = 512;
+        max_tex_total = 8 * 1024 * 1024;
+        max_img_pixels = 2500000LL;
+        max_parallel_imgs = 2;
     }
 
     gfxInitDefault();
