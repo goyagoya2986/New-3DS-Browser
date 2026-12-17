@@ -31,8 +31,8 @@ $(TARGET).elf: $(OBJ)
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
-APP_TITLE   := 3DS Browser
-APP_AUTHOR  := Homebrew
+APP_TITLE   := NeoBrowse 3D	
+APP_AUTHOR  := ごーや
 APP_ICON    := icon.png
 
 cia: $(TARGET).elf
