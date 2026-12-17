@@ -37,7 +37,7 @@ AccessControlInfo:
    - UseCardSpi
   MemoryType              : Application
   HandleTableSize         : 0x200
-  SystemMode              : 64MB
+  SystemMode              : 80MB   # Old 3DS 拡張メモリ(64→80MB)。起動時に本体が自動で再起動して切り替わる
   IdealProcessor          : 0
   AffinityMask            : 1
   Priority                : 16
@@ -109,6 +109,8 @@ AccessControlInfo:
    - $emin
    - ac:u
    - am:net
+   - am:app
+   - ns:s
    - boss:U
    - cam:u
    - cecd:u
