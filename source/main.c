@@ -63,6 +63,9 @@ static int max_parallel_imgs = 1;
  * CIA の ExHeader の SystemMode(app.rsf)で拡張メモリを要求し、
  * NS(ns:s) の RebootToTitle で本体を再起動して、そのモードで自分自身を起動し直す。 */
 #define SELF_TITLE_ID   0x000400000F432100ULL   /* app.rsf: UniqueId 0x0F4321 */
+/* NS_RebootToTitle の appmemtype。app.rsf の SystemMode と合わせること
+ * 0=64MB 2=96MB 3=80MB 4=72MB */
+#define EXT_MEM_TYPE    3
 #define EXT_MEM_MIN     (80u * 1024u * 1024u)   /* これ以上なら拡張モードで動作中とみなす */
 static unsigned app_mem_bytes = 0;
 static bool ext_mem_active = false;
@@ -2227,7 +2230,7 @@ static void reboot_into_extended_mode(void) {
         ui_dirty = 1;
         return;
     }
-    Result rc = NS_RebootToTitle(MEDIATYPE_SD, SELF_TITLE_ID);
+    Result rc = NS_RebootToTitle(MEDIATYPE_SD, SELF_TITLE_ID, EXT_MEM_TYPE);
     nsExit();
     /* 成功時はここに戻らず本体が再起動する */
     snprintf(status, sizeof status, "再起動に失敗しました (0x%08lX)", (unsigned long)rc);
