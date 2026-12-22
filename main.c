@@ -63,6 +63,9 @@ static int max_parallel_imgs = 1;
  * CIA の ExHeader の SystemMode(app.rsf)で拡張メモリを要求し、
  * NS(ns:s) の RebootToTitle で本体を再起動して、そのモードで自分自身を起動し直す。 */
 #define SELF_TITLE_ID   0x000400000F432100ULL   /* app.rsf: UniqueId 0x0F4321 */
+/* NS_RebootToTitle の appmemtype。app.rsf の SystemMode と合わせること
+ * 0=64MB 2=96MB 3=80MB 4=72MB */
+#define EXT_MEM_TYPE    3
 #define EXT_MEM_MIN     (80u * 1024u * 1024u)   /* これ以上なら拡張モードで動作中とみなす */
 static unsigned app_mem_bytes = 0;
 static bool ext_mem_active = false;
@@ -1136,7 +1139,8 @@ static int load_page(const char *url, const char *post, int keep_view) {
 
     Buf raw = {0};
     char ctype[128], fin[URL_MAX];
-    if (!fetch(url, post, MAX_BODY, &raw, ctype, sizeof ctype, fin, sizeof fin, NULL)) {
+    long http_code = 0;
+    if (!fetch(url, post, MAX_BODY, &raw, ctype, sizeof ctype, fin, sizeof fin, &http_code)) {
         free(raw.d);
         ui_dirty = 1;
         return 0;
@@ -1157,6 +1161,15 @@ static int load_page(const char *url, const char *post, int keep_view) {
     Enc enc = charset_detect(ctype, rd, raw.n);
     size_t un = 0;
     char *utf = charset_to_utf8(rd, raw.n, enc, &un);
+    /* 空ページ診断用: 受信サイズと先頭部分を控える(タグは記号を置き換えて文字として表示) */
+    size_t raw_n = raw.n;
+    char head[161];
+    size_t hn = 0;
+    for (; hn < sizeof head - 1 && hn < raw_n; hn++) {
+        unsigned char c = (unsigned char)rd[hn];
+        head[hn] = (c < 0x20 || c >= 0x7F || c == '&') ? '.' : c == '<' ? '[' : c == '>' ? ']' : (char)c;
+    }
+    head[hn] = 0;
     free(raw.d);
     if (!utf) { snprintf(status, sizeof status, "メモリ不足"); ui_dirty = 1; return 0; }
 
@@ -1164,7 +1177,14 @@ static int load_page(const char *url, const char *post, int keep_view) {
     doc_init(&nd);
     doc_parse(&nd, utf, fin);
     free(utf);
-    if (nd.nitems == 0) doc_parse(&nd, "<p>(空のページ)</p>", fin);
+    if (nd.nitems == 0) {
+        char diag[600];
+        snprintf(diag, sizeof diag,
+                 "<p>(空のページ)</p><p>HTTP %ld</p><p>受信 %u bytes / 変換後 %u bytes</p>"
+                 "<p>形式: %.80s</p><p>先頭: %s</p>",
+                 http_code, (unsigned)raw_n, (unsigned)un, ctype[0] ? ctype : "(なし)", head);
+        doc_parse(&nd, diag, fin);
+    }
     install_doc(&nd, fin);
     if (!keep_view) default_view();
     clamp_pan();
@@ -2227,7 +2247,7 @@ static void reboot_into_extended_mode(void) {
         ui_dirty = 1;
         return;
     }
-    Result rc = NS_RebootToTitle(MEDIATYPE_SD, SELF_TITLE_ID);
+    Result rc = NS_RebootToTitle(MEDIATYPE_SD, SELF_TITLE_ID, EXT_MEM_TYPE);
     nsExit();
     /* 成功時はここに戻らず本体が再起動する */
     snprintf(status, sizeof status, "再起動に失敗しました (0x%08lX)", (unsigned long)rc);
