@@ -1132,6 +1132,25 @@ static void default_view(void) {
 
 static void draw_frame(void);
 
+/* 本文が無いページから、JavaScript / meta refresh の転送先を拾う */
+static int find_jump(const char *body, char *out, size_t sz) {
+    static const char *keys[] = { "location.replace(", "location.assign(", "location.href=",
+                                  "location.href =", "location=", "location =", "url=" };
+    for (int i = 0; i < (int)(sizeof keys / sizeof keys[0]); i++) {
+        const char *p = strstr(body, keys[i]);
+        if (!p) continue;
+        p += strlen(keys[i]);
+        while (*p == ' ' || *p == '"' || *p == '\'') p++;
+        size_t n = strcspn(p, "\"'<> );\r\n");
+        if (n == 0 || n >= sz) continue;
+        if (strncmp(p, "http", 4) != 0 && *p != '/') continue;
+        memcpy(out, p, n);
+        out[n] = 0;
+        return 1;
+    }
+    return 0;
+}
+
 static int load_page(const char *url, const char *post, int keep_view) {
     snprintf(status, sizeof status, "読み込み中...");
     ui_dirty = 1;
@@ -1176,6 +1195,20 @@ static int load_page(const char *url, const char *post, int keep_view) {
     Doc nd;
     doc_init(&nd);
     doc_parse(&nd, utf, fin);
+    static int jumps = 0; /* 転送のくり返しは3回まで */
+    char jump[URL_MAX];
+    if (nd.nitems == 0 && jumps < 3 && find_jump(utf, jump, sizeof jump)) {
+        char next[URL_MAX];
+        resolve_url(fin, jump, next, sizeof next);
+        if (strcmp(next, fin) != 0) {
+            free(utf);
+            doc_free(&nd);
+            jumps++;
+            int ok = load_page(next, NULL, keep_view);
+            jumps--;
+            return ok;
+        }
+    }
     free(utf);
     if (nd.nitems == 0) {
         char diag[600];
