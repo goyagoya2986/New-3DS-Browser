@@ -1139,7 +1139,8 @@ static int load_page(const char *url, const char *post, int keep_view) {
 
     Buf raw = {0};
     char ctype[128], fin[URL_MAX];
-    if (!fetch(url, post, MAX_BODY, &raw, ctype, sizeof ctype, fin, sizeof fin, NULL)) {
+    long http_code = 0;
+    if (!fetch(url, post, MAX_BODY, &raw, ctype, sizeof ctype, fin, sizeof fin, &http_code)) {
         free(raw.d);
         ui_dirty = 1;
         return 0;
@@ -1160,6 +1161,15 @@ static int load_page(const char *url, const char *post, int keep_view) {
     Enc enc = charset_detect(ctype, rd, raw.n);
     size_t un = 0;
     char *utf = charset_to_utf8(rd, raw.n, enc, &un);
+    /* 空ページ診断用: 受信サイズと先頭部分を控える(タグは記号を置き換えて文字として表示) */
+    size_t raw_n = raw.n;
+    char head[161];
+    size_t hn = 0;
+    for (; hn < sizeof head - 1 && hn < raw_n; hn++) {
+        unsigned char c = (unsigned char)rd[hn];
+        head[hn] = (c < 0x20 || c >= 0x7F || c == '&') ? '.' : c == '<' ? '[' : c == '>' ? ']' : (char)c;
+    }
+    head[hn] = 0;
     free(raw.d);
     if (!utf) { snprintf(status, sizeof status, "メモリ不足"); ui_dirty = 1; return 0; }
 
@@ -1167,7 +1177,14 @@ static int load_page(const char *url, const char *post, int keep_view) {
     doc_init(&nd);
     doc_parse(&nd, utf, fin);
     free(utf);
-    if (nd.nitems == 0) doc_parse(&nd, "<p>(空のページ)</p>", fin);
+    if (nd.nitems == 0) {
+        char diag[600];
+        snprintf(diag, sizeof diag,
+                 "<p>(空のページ)</p><p>HTTP %ld</p><p>受信 %u bytes / 変換後 %u bytes</p>"
+                 "<p>形式: %.80s</p><p>先頭: %s</p>",
+                 http_code, (unsigned)raw_n, (unsigned)un, ctype[0] ? ctype : "(なし)", head);
+        doc_parse(&nd, diag, fin);
+    }
     install_doc(&nd, fin);
     if (!keep_view) default_view();
     clamp_pan();
@@ -1416,8 +1433,10 @@ static void kbd_apply_romaji(char *buf, size_t sz) {
     }
 }
 
+#define CAND_SZ 384
+
 /* ローカル履歴＆辞書から最大3件の予測候補を生成 */
-static int build_local_candidates(const char *query, char cands[3][96]) {
+static int build_local_candidates(const char *query, char cands[3][CAND_SZ]) {
     int count = 0;
     if (!query || !query[0]) {
         strcpy(cands[0], "google.com");
@@ -1435,7 +1454,7 @@ static int build_local_candidates(const char *query, char cands[3][96]) {
             int dup = 0;
             for (int k = 0; k < count; k++) if (strcmp(cands[k], u) == 0) dup = 1;
             if (!dup) {
-                snprintf(cands[count++], 96, "%s", u);
+                snprintf(cands[count++], CAND_SZ, "%s", u);
             }
         }
     }
@@ -1446,18 +1465,75 @@ static int build_local_candidates(const char *query, char cands[3][96]) {
             int dup = 0;
             for (int k = 0; k < count; k++) if (strcmp(cands[k], builtin_dict[i]) == 0) dup = 1;
             if (!dup) {
-                snprintf(cands[count++], 96, "%s", builtin_dict[i]);
+                snprintf(cands[count++], CAND_SZ, "%s", builtin_dict[i]);
             }
         }
     }
     return count;
 }
 
-/* Google日本語変換APIから漢字・予測候補を最大3件取得 (オンライン時) */
-static int fetch_jp_candidates(const char *hiragana, char cands[3][96]) {
+/* JSON文字列を1つ読む。out が NULL なら読み飛ばすだけ */
+static const char *json_str(const char *p, char *out, size_t sz) {
+    size_t n = 0;
+    for (p++; *p && *p != '"'; p++) {
+        if (*p == '\\' && p[1]) p++;
+        if (out && n + 1 < sz) out[n++] = *p;
+    }
+    if (out) out[n] = 0;
+    return *p ? p + 1 : p;
+}
+
+/* 応答 [["よみ",["候補",...]],...] の全文節をつなげて、候補を最大3件作る */
+static int parse_translit(const char *p, char cands[3][CAND_SZ]) {
+    int depth = 0, max = 0;
+    char seg[3][CAND_SZ];
+    int nseg = 0;
+    for (int i = 0; i < 3; i++) cands[i][0] = 0;
+    while (*p) {
+        if (*p == '"') {
+            if (depth == 3) {
+                if (nseg < 3) p = json_str(p, seg[nseg++], CAND_SZ);
+                else p = json_str(p, NULL, 0);
+            } else p = json_str(p, NULL, 0);
+            continue;
+        }
+        if (*p == '[') {
+            depth++;
+            if (depth == 3) nseg = 0;
+        } else if (*p == ']') {
+            if (depth == 3 && nseg > 0) {
+                for (int i = 0; i < 3; i++) {
+                    const char *w = seg[i < nseg ? i : 0];
+                    size_t l = strlen(cands[i]);
+                    if (l + strlen(w) < CAND_SZ) strcpy(cands[i] + l, w);
+                }
+                if (nseg > max) max = nseg;
+            }
+            depth--;
+        }
+        p++;
+    }
+    return max;
+}
+
+/* 末尾の「まだ変換していないかな」の開始位置。fixed より前は確定済み */
+static size_t kana_tail_start(const char *buf, size_t fixed) {
+    size_t i = strlen(buf);
+    while (i >= fixed + 3) {
+        const unsigned char *c = (const unsigned char *)buf + i - 3;
+        if (c[0] != 0xE3) break;
+        unsigned cp = 0x3000u | ((c[1] & 0x3Fu) << 6) | (c[2] & 0x3Fu);
+        if (!((cp >= 0x3041 && cp <= 0x3096) || cp == 0x30FC || cp == 0x3001 || cp == 0x3002)) break;
+        i -= 3;
+    }
+    return i;
+}
+
+/* Google日本語変換APIから変換候補を最大3件取得 (オンライン時) */
+static int fetch_jp_candidates(const char *hiragana, char cands[3][CAND_SZ]) {
     if (!hiragana || !hiragana[0] || !g_curl) return 0;
 
-    char q[384];
+    char q[1536];
     size_t k = 0;
     for (const char *p = hiragana; *p && k + 4 < sizeof q; p++) {
         unsigned char c = (unsigned char)*p;
@@ -1466,35 +1542,16 @@ static int fetch_jp_candidates(const char *hiragana, char cands[3][96]) {
     }
     q[k] = 0;
 
-    char url[512];
+    char url[1700];
     snprintf(url, sizeof url, "http://www.google.com/transliterate?langpair=ja-Hira%%7Cja&text=%s", q);
 
     Buf raw = {0};
-    char ctype[64], fin[256];
+    char ctype[64], fin[1700];
     if (!fetch(url, NULL, 16384, &raw, ctype, sizeof ctype, fin, sizeof fin, NULL) || !raw.d) {
         free(raw.d);
         return 0;
     }
-
-    int cnt = 0;
-    const char *p = strstr(raw.d, ",[");
-    if (p) {
-        p += 2;
-        while (*p && *p != ']' && cnt < 3) {
-            const char *s = strchr(p, '"');
-            if (!s) break;
-            s++;
-            const char *e = strchr(s, '"');
-            if (!e) break;
-            size_t len = (size_t)(e - s);
-            if (len > 0 && len < 95) {
-                memcpy(cands[cnt], s, len);
-                cands[cnt][len] = 0;
-                cnt++;
-            }
-            p = e + 1;
-        }
-    }
+    int cnt = parse_translit(raw.d, cands);
     free(raw.d);
     return cnt;
 }
@@ -1525,8 +1582,15 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
     int input_mode = 0;
     int result = 0;
     int prev_touch = 0;
-    char cands[3][96];
+    char cands[3][CAND_SZ];
     int n_cands = build_local_candidates(buf, cands);
+    size_t fixed_len = strlen(buf); /* ここまでは確定済み(再変換しない) */
+    size_t conv_start = 0;          /* 変換候補が置き換える位置 */
+    int conv_mode = 0;              /* 1: 候補欄は変換結果 */
+    int do_convert = 0;
+
+    char last_buf[512];
+    snprintf(last_buf, sizeof last_buf, "%s", buf);
 
     while (aptMainLoop()) {
         hidScanInput();
@@ -1542,10 +1606,7 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
         if (kd & KEY_X) {
             input_mode = (input_mode + 1) % 3;
         }
-        if ((kd & KEY_R) && buf[0]) {
-            int fetched = fetch_jp_candidates(buf, cands);
-            if (fetched > 0) n_cands = fetched;
-        }
+        if (kd & KEY_R) do_convert = 1;
 
         if ((kd & KEY_TOUCH) || ((kh & KEY_TOUCH) && !prev_touch)) {
             touchPosition tp;
@@ -1556,7 +1617,14 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
             if (py >= 42 && py <= 64 && n_cands > 0) {
                 int idx = (px - 4) / 104;
                 if (idx >= 0 && idx < n_cands) {
-                    snprintf(buf, sizeof buf, "%s", cands[idx]);
+                    if (conv_mode) {
+                        buf[conv_start] = 0;
+                        kbd_append_str(buf, sizeof buf, cands[idx]);
+                        fixed_len = strlen(buf);
+                    } else {
+                        snprintf(buf, sizeof buf, "%s", cands[idx]);
+                        fixed_len = strlen(buf);
+                    }
                     n_cands = build_local_candidates(buf, cands);
                 }
             }
@@ -1572,8 +1640,7 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
                     kbd_append_str(buf, sizeof buf, ".jp");
                     n_cands = build_local_candidates(buf, cands);
                 } else if (px >= 148 && px < 216) {
-                    int fetched = fetch_jp_candidates(buf, cands);
-                    if (fetched > 0) n_cands = fetched;
+                    do_convert = 1;
                 } else if (px >= 218 && px < 268) {
                     kbd_backspace(buf);
                     n_cands = build_local_candidates(buf, cands);
@@ -1611,6 +1678,31 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
         }
         prev_touch = (kh & KEY_TOUCH) ? 1 : 0;
 
+        /* 入力が変わったら候補欄は通常の予測に戻る */
+        if (strcmp(buf, last_buf) != 0) {
+            conv_mode = 0;
+            snprintf(last_buf, sizeof last_buf, "%s", buf);
+        }
+        if (strlen(buf) < fixed_len) fixed_len = strlen(buf);
+        if (do_convert) {
+            do_convert = 0;
+            size_t l = strlen(buf);
+            if (input_mode == 2 && l && buf[l - 1] == 'n') { /* 末尾の n は「ん」 */
+                buf[l - 1] = 0;
+                kbd_append_str(buf, sizeof buf, "ん");
+                snprintf(last_buf, sizeof last_buf, "%s", buf);
+            }
+            size_t st = kana_tail_start(buf, fixed_len);
+            char found[3][CAND_SZ];
+            int got = buf[st] ? fetch_jp_candidates(buf + st, found) : 0;
+            if (got > 0) {
+                memcpy(cands, found, sizeof found);
+                n_cands = got;
+                conv_start = st;
+                conv_mode = 1;
+            }
+        }
+
         /* 描画フレーム */
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 
@@ -1640,7 +1732,8 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
             char disp[80];
             size_t blen = strlen(buf);
             const char *tail = buf;
-            if (blen > 36) tail = buf + (blen - 36);
+            if (blen > 54) tail = buf + (blen - 54);
+            while (((unsigned char)*tail & 0xC0) == 0x80) tail++;
             snprintf(disp, sizeof disp, "%s_", tail);
             C2D_Text it;
             if (parse_line(&it, kbdBuf, disp)) {
@@ -1653,8 +1746,8 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
         for (int c = 0; c < 3; c++) {
             float cx = 4.0f + c * 104.0f;
             if (c < n_cands) {
-                char short_c[24];
-                shorten(short_c, sizeof short_c, cands[c], 11);
+                char short_c[48];
+                shorten(short_c, sizeof short_c, cands[c], conv_mode ? 8 : 11);
                 draw_kbd_rect_btn(cx, 42.0f, 102.0f, 22.0f, short_c, C2D_Color32(255, 250, 220, 255), COL_LINK, 0.38f);
             } else {
                 C2D_DrawRectSolid(cx, 42.0f, 0.0f, 102.0f, 22.0f, C2D_Color32(224, 228, 236, 255));
