@@ -8,7 +8,7 @@ TARGET  := browser
 SOURCES := source
 BUILD   := build
 
-SRC     := $(wildcard $(SOURCES)/*.c)
+SRC     := $(wildcard $(SOURCES)/*.c $(SOURCES)/video/*.c)
 OBJ     := $(SRC:.c=.o)
 
 PORTLIBS_3DS := $(DEVKITPRO)/portlibs/3ds
