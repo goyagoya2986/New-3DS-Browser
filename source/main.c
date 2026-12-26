@@ -1,4 +1,6 @@
 #include <3ds.h>
+#include "video/player.h"
+#include "video/video_gfx.h"
 #include <citro2d.h>
 #include <math.h>
 #include <stdio.h>
@@ -1151,7 +1153,116 @@ static int find_jump(const char *body, char *out, size_t sz) {
     return 0;
 }
 
+/* ---------- 動画再生(New 3DS / New 2DS LL, MP4直リンクのみ, 音声なし) ---------- */
+static int is_mp4_url(const char *u) {
+    size_t n = strcspn(u, "?#");
+    return n > 4 && u[n-4] == '.' && tolower((unsigned char)u[n-3]) == 'm' &&
+           tolower((unsigned char)u[n-2]) == 'p' && u[n-1] == '4';
+}
+
+static void video_text(C2D_TextBuf tb, const char *s, float x, float y) {
+    C2D_Text t;
+    parse_line(&t, tb, s);
+    C2D_TextOptimize(&t);
+    C2D_DrawText(&t, C2D_WithColor, x, y, 0.0f, 0.45f, 0.45f, C2D_Color32(255, 255, 255, 255));
+}
+
+static void play_video(const char *url) {
+    if (!is_new3ds) { snprintf(status, sizeof status, "動画はNew 3DS/New 2DS専用です"); return; }
+    if (linearSpaceFree() < (13u << 20)) {
+        snprintf(status, sizeof status, "動画用メモリ不足 (linear %uKB)", (unsigned)(linearSpaceFree() >> 10));
+        return;
+    }
+    C2D_TextBuf tb = C2D_TextBufNew(1024);
+    if (!tb) { snprintf(status, sizeof status, "メモリ不足"); return; }
+
+    PlayerConfig cfg;
+    player_config_default(&cfg, &vdec_mvd_ops);
+    cfg.stream.ring_bytes = 2u << 20;
+    cfg.stream.verify_tls = false; /* 本体の通信と同じ設定 */
+    Player *pl = player_open(url, &cfg);
+    if (!pl) { C2D_TextBufDelete(tb); snprintf(status, sizeof status, "動画を開けません"); return; }
+
+    VideoTex vt;
+    memset(&vt, 0, sizeof vt);
+    bool tex_failed = false;
+
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 kd = hidKeysDown();
+        if (kd & KEY_B) break;
+        u32 pos = player_position_ms(pl), dur = player_duration_ms(pl);
+        if (kd & KEY_A) player_set_paused(pl, !player_paused(pl));
+        if (dur) {
+            if (kd & KEY_DLEFT) player_seek_ms(pl, pos > 10000 ? pos - 10000 : 0);
+            if (kd & KEY_DRIGHT) player_seek_ms(pl, pos + 10000 < dur ? pos + 10000 : dur);
+            if (kd & KEY_TOUCH) {
+                touchPosition tp;
+                hidTouchRead(&tp);
+                if (tp.py >= 90 && tp.py <= 150) {
+                    int x = tp.px < 20 ? 0 : tp.px > 300 ? 280 : tp.px - 20;
+                    player_seek_ms(pl, (u32)((u64)dur * (u32)x / 280));
+                }
+            }
+        }
+
+        bool changed = false;
+        const VFrame *f = player_tick(pl, (u32)osGetTime(), &changed);
+        u32 w = 0, h = 0;
+        if (!vt.ok && !tex_failed && player_video_size(pl, &w, &h)) tex_failed = !vtex_init(&vt, w, h);
+        if (vt.ok && f && changed) vtex_upload(&vt, f);
+
+        PlState st = player_state(pl);
+        static const char *names[] = { "接続中...", "読み込み中...", "再生中", "一時停止", "再生終了", "エラー" };
+        char line[64], err[160] = "";
+        snprintf(line, sizeof line, "%s  %u:%02u / %u:%02u  受信%d%%", names[st],
+                 (unsigned)(pos / 60000), (unsigned)(pos / 1000 % 60),
+                 (unsigned)(dur / 60000), (unsigned)(dur / 1000 % 60), player_buffer_percent(pl));
+        if (st == PL_ERROR) player_error_text(pl, err, sizeof err);
+        if (tex_failed) snprintf(err, sizeof err, "映像テクスチャを作れません");
+
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        C2D_TextBufClear(tb);
+        C2D_TargetClear(topT, C2D_Color32(0, 0, 0, 255));
+        C2D_SceneBegin(topT);
+        if (vt.ok && f) {
+            float k = 400.0f / vt.w;
+            if (vt.h * k > 240.0f) k = 240.0f / vt.h;
+            vtex_draw(&vt, (400.0f - vt.w * k) / 2, (240.0f - vt.h * k) / 2, vt.w * k, vt.h * k);
+        }
+        C2D_TargetClear(botT, C2D_Color32(20, 22, 30, 255));
+        C2D_SceneBegin(botT);
+        video_text(tb, line, 20.0f, 60.0f);
+        C2D_DrawRectSolid(20.0f, 114.0f, 0.0f, 280.0f, 12.0f, C2D_Color32(80, 80, 90, 255));
+        if (dur) C2D_DrawRectSolid(20.0f, 114.0f, 0.0f, 280.0f * (pos > dur ? dur : pos) / dur, 12.0f,
+                                   C2D_Color32(80, 170, 255, 255));
+        video_text(tb, "A: 再生/停止  十字左右: 10秒  B: 戻る", 20.0f, 160.0f);
+        for (size_t i = 0, row = 0, len = strlen(err); i < len && row < 3; row++) {
+            size_t n = len - i > 45 ? 45 : len - i;
+            while (i + n < len && ((unsigned char)err[i + n] & 0xC0) == 0x80) n--;
+            char part[48];
+            memcpy(part, err + i, n);
+            part[n] = 0;
+            video_text(tb, part, 8.0f, 185.0f + 16.0f * row);
+            i += n;
+        }
+        C3D_FrameEnd(0);
+    }
+
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW); /* GPUがテクスチャを使い終わるのを待つ */
+    C3D_FrameEnd(0);
+    player_close(pl);
+    vtex_free(&vt);
+    C2D_TextBufDelete(tb);
+    snprintf(status, sizeof status, "動画を閉じました");
+}
+
 static int load_page(const char *url, const char *post, int keep_view) {
+    if (!post && is_mp4_url(url)) {
+        play_video(url);
+        ui_dirty = 1;
+        return 0;
+    }
     snprintf(status, sizeof status, "読み込み中...");
     ui_dirty = 1;
     draw_frame();
@@ -1165,6 +1276,14 @@ static int load_page(const char *url, const char *post, int keep_view) {
         return 0;
     }
     const char *rd = raw.d ? raw.d : "";
+
+    /* URLが .mp4 で終わらなくても、中身や転送先がMP4なら再生する */
+    if (!post && (has_ci(ctype, "video/mp4") || is_mp4_url(fin))) {
+        free(raw.d);
+        play_video(fin);
+        ui_dirty = 1;
+        return 0;
+    }
 
     if (ctype[0] && !has_ci(ctype, "text") && !has_ci(ctype, "html") && !has_ci(ctype, "xml")) {
         char msg[300];
