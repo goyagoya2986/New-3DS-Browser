@@ -30,7 +30,7 @@ u32 __ctru_heap_size = 48 * 1024 * 1024;
 #define URL_MAX 1024
 #define TITLE_MAX 128
 #define HIST_MAX 32
-#define SAVED_HIST_MAX 100
+#define SAVED_HIST_MAX 5000
 #define MAX_TABS 4
 #define SOC_ALIGN      0x1000
 #define SOC_BUFFERSIZE 0x100000
@@ -113,7 +113,8 @@ typedef struct {
     char url[URL_MAX];
     char title[TITLE_MAX];
 } SavedHistItem;
-static SavedHistItem saved_hist[SAVED_HIST_MAX];
+static SavedHistItem *saved_hist = NULL; /* 件数に合わせて拡張する */
+static int saved_hist_cap = 0;
 static int n_saved_hist = 0;
 
 /* ---------- レイアウト結果 ---------- */
@@ -308,6 +309,19 @@ static void save_history_file(void) {
     fclose(fp);
 }
 
+/* need 件分の場所を確保する。失敗したら 0(今ある分はそのまま) */
+static int hist_reserve(int need) {
+    if (need <= saved_hist_cap) return 1;
+    int cap = saved_hist_cap ? saved_hist_cap * 2 : 128;
+    if (cap > SAVED_HIST_MAX) cap = SAVED_HIST_MAX;
+    if (need > cap) return 0;
+    SavedHistItem *n = realloc(saved_hist, (size_t)cap * sizeof *n);
+    if (!n) return 0;
+    saved_hist = n;
+    saved_hist_cap = cap;
+    return 1;
+}
+
 static void load_history_file(void) {
     ensure_data_dir();
     n_saved_hist = 0;
@@ -318,7 +332,7 @@ static void load_history_file(void) {
         return;
     }
     char line[URL_MAX + TITLE_MAX + 8];
-    while (fgets(line, sizeof line, fp) && n_saved_hist < SAVED_HIST_MAX) {
+    while (fgets(line, sizeof line, fp) && hist_reserve(n_saved_hist + 1)) {
         size_t l = strlen(line);
         while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
         char *tab = strchr(line, '\t');
@@ -350,10 +364,12 @@ static void record_saved_history(const char *url, const char *title) {
     if (found >= 0) {
         memmove(&saved_hist[1], &saved_hist[0], (size_t)found * sizeof(SavedHistItem));
     } else {
-        int move_cnt = n_saved_hist < SAVED_HIST_MAX ? n_saved_hist : SAVED_HIST_MAX - 1;
+        /* 上限かメモリ不足なら一番古いものを捨てる */
+        if (hist_reserve(n_saved_hist + 1)) n_saved_hist++;
+        if (n_saved_hist == 0) return;
+        int move_cnt = n_saved_hist - 1;
         if (move_cnt > 0)
             memmove(&saved_hist[1], &saved_hist[0], (size_t)move_cnt * sizeof(SavedHistItem));
-        if (n_saved_hist < SAVED_HIST_MAX) n_saved_hist++;
     }
     snprintf(saved_hist[0].url, URL_MAX, "%s", url);
     snprintf(saved_hist[0].title, TITLE_MAX, "%s", clean_title);
