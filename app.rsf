@@ -3,7 +3,7 @@ BasicInfo:
   CompanyCode             : "00"
   ProductCode             : "CTR-P-BRWS"
   ContentType             : Application
-  Logo                    : None
+  Logo                    : Homebrew
 
 TitleInfo:
   Platform                : CTR
