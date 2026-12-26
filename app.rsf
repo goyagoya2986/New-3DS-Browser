@@ -3,7 +3,7 @@ BasicInfo:
   CompanyCode             : "00"
   ProductCode             : "CTR-P-BRWS"
   ContentType             : Application
-  Logo                    : Homebrew
+  Logo                    : None
 
 TitleInfo:
   Platform                : CTR
@@ -21,7 +21,7 @@ AccessControlInfo:
   CoreVersion             : 2
   DescVersion             : 2
   ReleaseKernelMajor      : "02"
-  ReleaseKernelMinor      : "33"
+  ReleaseKernelMinor      : "44"
   UseExtSaveData          : false
   ExtSaveDataId           : 0x00000000
   FileSystemAccess:
@@ -38,6 +38,10 @@ AccessControlInfo:
   MemoryType              : Application
   HandleTableSize         : 0x200
   SystemMode              : 80MB   # Old 3DS 拡張メモリ(64→80MB)。起動時に本体が自動で再起動して切り替わる
+  SystemModeExt           : 124MB   # New 3DS: 動画用の linear を確保
+  CpuSpeed                : 804MHz
+  EnableL2Cache           : true
+  CanAccessCore2          : true
   IdealProcessor          : 0
   AffinityMask            : 1
   Priority                : 16
@@ -111,6 +115,7 @@ AccessControlInfo:
    - am:net
    - am:app
    - ns:s
+   - mvd:STD       # New 3DS H.264 ハードウェアデコーダ(動画再生)
    - boss:U
    - cam:u
    - cecd:u
