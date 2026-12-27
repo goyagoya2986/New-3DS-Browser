@@ -144,6 +144,9 @@ AccessControlInfo:
    - y2r:u
 
 SystemControlInfo:
+  # MVD はアプリ起動時に自動で立ち上がらないので、依存モジュールとして指定する
+  Dependency:
+    mvd: 0x0004013020004102
   SaveDataSize            : 0KB
   RemasterVersion         : 0
   StackSize               : 0x00040000
