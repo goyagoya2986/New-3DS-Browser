@@ -84,7 +84,7 @@ static int mvd_feed(VDec *d, size_t len) {
     if (len == 0 || len > c->cap) return VDEC_ERROR;
     GSPGPU_FlushDataCache(c->nal, (u32)len);
     MVDSTD_ProcessNALUnitOut out;
-    vdbg_stage = 1; /* NAL処理中 */
+    vdbg_stage = 5; /* NAL処理中 */
     Result r = mvdstdProcessVideoFrame(c->nal, len, 0, &out);
     c->last = r;
     vdbg_stage = 0; vdbg_in++; vdbg_res = (u32)r;
@@ -98,7 +98,7 @@ static bool mvd_render(VDec *d, void *dst) {
     c->cfg.physaddr_outdata0 = osConvertVirtToPhys(dst);
     /* wait=true は BUSY の間ずっと戻らないので、約1秒で打ち切る */
     Result r;
-    vdbg_stage = 2; /* 映像出力中 */
+    vdbg_stage = 6; /* 映像出力中 */
     u64 t0 = osGetTime();
     for (;;) {
         r = mvdstdRenderVideoFrame(&c->cfg, false);

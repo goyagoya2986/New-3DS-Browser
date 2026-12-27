@@ -97,6 +97,7 @@ static void decode_main(void *arg) {
     char err[160];
     u8 *sample = NULL;
 
+    vdbg_stage = 1;
     if (!mp4_open(&p->mp4, p->hs, &p->stop, err, sizeof err)) {
         if (!A_LOAD(&p->stop)) fail(p, err);
         return;
@@ -106,8 +107,10 @@ static void decode_main(void *arg) {
 
     VDec *d = &p->dec;
     d->ops = p->cfg.vdec;
+    vdbg_stage = 2;
     if (!d->ops->open(d, m->width, m->height, (size_t)m->max_sample + 16, err, sizeof err)) { fail(p, err); goto done; }
     p->dec_open = true;
+    vdbg_stage = 3;
     if (!fp_init(&p->pool, p->cfg.frame_slots, d->ops->frame_bytes(d))) { fail(p, "フレームバッファ(linear)を確保できません"); goto done; }
     sample = (u8 *)malloc(m->max_sample ? m->max_sample : 1);
     if (!sample) { fail(p, "メモリ不足"); goto done; }
@@ -168,6 +171,7 @@ static void decode_main(void *arg) {
         }
 
         /* --- サンプルを読む --- */
+        vdbg_stage = 4;
         position_stream(p, idx);
         HsReadResult rr = hs_read_full(p->hs, sample, m->size[idx], PL_STALL_MS, &p->cancel_read);
         if (rr == HS_READ_CANCEL) {
