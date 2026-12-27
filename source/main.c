@@ -31,7 +31,7 @@ u32 __ctru_heap_size = 48 * 1024 * 1024;
 #define TITLE_MAX 128
 #define HIST_MAX 32
 #define SAVED_HIST_MAX 5000
-#define MAX_TABS 4
+#define MAX_TABS 5
 #define SOC_ALIGN      0x1000
 #define SOC_BUFFERSIZE 0x100000
 
@@ -375,6 +375,8 @@ static void record_saved_history(const char *url, const char *title) {
     snprintf(saved_hist[0].title, TITLE_MAX, "%s", clean_title);
     save_history_file();
 }
+
+static int confirm_clear = 0; /* 履歴全削除の確認中 */
 
 static void clear_saved_history(void) {
     n_saved_hist = 0;
@@ -1195,6 +1197,7 @@ static void play_video(const char *url) {
     PlayerConfig cfg;
     player_config_default(&cfg, &vdec_mvd_ops);
     cfg.stream.ring_bytes = 2u << 20;
+    cfg.audio = &audio_ndsp_ops;
     cfg.stream.verify_tls = false; /* 本体の通信と同じ設定 */
     Player *pl = player_open(url, &cfg);
     if (!pl) { C2D_TextBufDelete(tb); snprintf(status, sizeof status, "動画を開けません"); return; }
@@ -1255,6 +1258,9 @@ static void play_video(const char *url) {
                  (unsigned long)vdbg_in, (unsigned long)vdbg_out, (unsigned long)vdbg_res);
         video_text(tb, dbg, 20.0f, 82.0f);
         u32 vw = 0, vh = 0;
+        char amsg[96];
+        player_audio_text(pl, amsg, sizeof amsg);
+        video_text(tb, amsg, 20.0f, 134.0f);
         if (player_video_size(pl, &vw, &vh)) {
             snprintf(dbg, sizeof dbg, "動画サイズ %lux%lu", (unsigned long)vw, (unsigned long)vh);
             video_text(tb, dbg, 20.0f, 14.0f);
@@ -2273,7 +2279,7 @@ static void draw_menu_overlay(void) {
     C2D_DrawRectSolid(309.0f, 8.0f, 0.0f, 1.0f, 186.0f, COL_BORD);
 
     const char *header = "メニュー";
-    if (menu_mode == MENU_TABS) header = "タブ管理 (最大4つ)";
+    if (menu_mode == MENU_TABS) header = "タブ管理 (最大5つ)";
     else if (menu_mode == MENU_HIST) header = "履歴 (SDカード保存)";
     else if (menu_mode == MENU_SETTINGS) header = "設定";
     draw_menu_text(header, 18.0f, 12.0f, 0.48f, COL_TBTX);
@@ -2288,9 +2294,9 @@ static void draw_menu_overlay(void) {
         draw_menu_text("ヒント: 下画面の上端から下スワイプでURL入力", 24.0f, 168.0f, 0.38f, COL_TEXT);
     } else if (menu_mode == MENU_TABS) {
         for (int i = 0; i < MAX_TABS; i++) {
-            float y = 38.0f + i * 30.0f;
+            float y = 36.0f + i * 25.0f;
             u32 row_bg = (i == cur_tab) ? C2D_Color32(215, 228, 255, 255) : C2D_Color32(236, 239, 246, 255);
-            C2D_DrawRectSolid(18.0f, y, 0.0f, 246.0f, 25.0f, row_bg);
+            C2D_DrawRectSolid(18.0f, y, 0.0f, 246.0f, 22.0f, row_bg);
             char lbl[64], short_t[44];
             if (tabs[i].used) {
                 shorten(short_t, sizeof short_t, tabs[i].title, 26);
@@ -2298,13 +2304,17 @@ static void draw_menu_overlay(void) {
             } else {
                 snprintf(lbl, sizeof lbl, "  %d: (空きタブ - タップで新規)", i + 1);
             }
-            draw_menu_text(lbl, 22.0f, y + 5.0f, 0.42f, COL_TEXT);
+            draw_menu_text(lbl, 22.0f, y + 4.0f, 0.42f, COL_TEXT);
             if (tabs[i].used) {
-                draw_menu_btn(268.0f, y, 34.0f, 25.0f, "消", COL_DANGER);
+                draw_menu_btn(268.0f, y, 34.0f, 22.0f, "消", COL_DANGER);
             }
         }
         draw_menu_btn(18.0f, 162.0f, 136.0f, 24.0f, "+ 新規タブ", COL_TB);
         draw_menu_btn(166.0f, 162.0f, 136.0f, 24.0f, "戻る", COL_BORD);
+    } else if (menu_mode == MENU_HIST && confirm_clear) {
+        draw_menu_text("履歴をすべて削除しますか？", 40.0f, 60.0f, 0.55f, COL_TEXT);
+        draw_menu_text("元に戻せません", 40.0f, 88.0f, 0.45f, COL_DANGER);
+        draw_menu_text("A: 削除    B: 撤回", 40.0f, 130.0f, 0.55f, COL_TEXT);
     } else if (menu_mode == MENU_HIST) {
         if (n_saved_hist == 0) {
             draw_menu_text("保存された履歴はありません", 24.0f, 70.0f, 0.46f, COL_TEXT);
@@ -2349,6 +2359,7 @@ static void draw_menu_overlay(void) {
 }
 
 static int handle_menu_touch(int px, int py) {
+    if (confirm_clear) return 1; /* 確認中は A / B だけ受け付ける */
     if (menu_mode == MENU_NONE) return 0;
 
     if ((px >= 274 && px <= 306 && py >= 10 && py <= 30) || px < 10 || px > 310 || py < 8 || py > 194) {
@@ -2364,8 +2375,8 @@ static int handle_menu_touch(int px, int py) {
         }
     } else if (menu_mode == MENU_TABS) {
         for (int i = 0; i < MAX_TABS; i++) {
-            float y = 38.0f + i * 30.0f;
-            if (py >= y && py <= y + 25.0f) {
+            float y = 36.0f + i * 25.0f;
+            if (py >= y && py <= y + 22.0f) {
                 if (tabs[i].used && px >= 268 && px <= 302) {
                     close_tab(i);
                     return 1;
@@ -2398,7 +2409,7 @@ static int handle_menu_touch(int px, int py) {
         if (py >= 162 && py <= 186) {
             if (px >= 18 && px <= 82) { if (hist_scroll >= 4) hist_scroll -= 4; return 1; }
             if (px >= 88 && px <= 152) { if (hist_scroll + 4 < n_saved_hist) hist_scroll += 4; return 1; }
-            if (px >= 162 && px <= 246) { clear_saved_history(); return 1; }
+            if (px >= 162 && px <= 246) { if (n_saved_hist) confirm_clear = 1; return 1; }
             if (px >= 252 && px <= 302) { menu_mode = MENU_MAIN; return 1; }
         }
     } else if (menu_mode == MENU_SETTINGS) {
@@ -2606,7 +2617,10 @@ int main(void) {
         u32 kd = hidKeysDown(), kh = hidKeysHeld(), ku = hidKeysUp();
         if (kd & KEY_START) break;
 
-        if (menu_mode == MENU_NONE) {
+        if (confirm_clear) {
+            if (kd & KEY_A) { confirm_clear = 0; clear_saved_history(); }
+            else if (kd & KEY_B) { confirm_clear = 0; ui_dirty = 1; }
+        } else if (menu_mode == MENU_NONE) {
             circlePosition cp;
             hidCircleRead(&cp);
             float ax = fabsf((float)cp.dx) > 20 ? cp.dx / 156.0f : 0;
@@ -2668,7 +2682,7 @@ int main(void) {
             int hb = hit_button(lastX, lastY);
             pressed = -1;
             if (tbtn >= 0) {
-                if (hb == tbtn) do_action(tbtn);
+                if (hb == tbtn) { confirm_clear = 0; do_action(tbtn); }
             } else if (menu_mode != MENU_NONE) {
                 handle_menu_touch(lastX, lastY);
             } else if (moved <= 8.0f) {
