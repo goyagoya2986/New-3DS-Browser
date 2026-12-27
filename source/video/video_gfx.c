@@ -22,9 +22,10 @@ static void build_mort(void) {
 
 bool vtex_init(VideoTex *v, u32 w, u32 h) {
     memset(v, 0, sizeof *v);
-    if (w == 0 || h == 0 || (w & 7) || (h & 7)) return false;
+    if (w == 0 || h == 0) return false;
     if (!g_mort_ready) build_mort();
-    u32 tw = pow2_ge(w), th = pow2_ge(h);
+    u32 aw = (w + 15) & ~15u, ah = (h + 15) & ~15u; /* フレームの実際の大きさ */
+    u32 tw = pow2_ge(aw), th = pow2_ge(ah);
     if (tw > 1024 || th > 1024) return false;
     if (!C3D_TexInit(&v->tex, (u16)tw, (u16)th, GPU_RGB565)) return false;
     memset(v->tex.data, 0, v->tex.size);
@@ -49,7 +50,7 @@ void vtex_upload(VideoTex *v, const VFrame *f) {
     const u16 *src = (const u16 *)f->pix;
     u16 *dst = (u16 *)v->tex.data;
     u32 tiles_x = v->tex.width >> 3;
-    u32 w = v->w, h = v->h;
+    u32 w = (v->w + 15) & ~15u, h = (v->h + 15) & ~15u;
     for (u32 ty = 0; ty < (h >> 3); ty++) {
         for (u32 tx = 0; tx < (w >> 3); tx++) {
             u16 *tile = dst + (((size_t)ty * tiles_x + tx) << 6);

@@ -6,7 +6,7 @@
  *
  * 入力は「開始コード 00 00 01 付きの NAL 1個」。MP4 の AVCC(長さ前置)→Annex-B 変換は
  * プレイヤー側で行う。入力バッファはデコーダが所有する(MVDはlinearメモリ必須のため)。
- * 出力は固定で RGB565、幅×高さ、行は詰めて(stride = width*2)並ぶ。
+ * 出力は固定で RGB565、幅と高さを16の倍数に切り上げた大きさで並ぶ。
  */
 #ifndef VIDEO_VDEC_H
 #define VIDEO_VDEC_H

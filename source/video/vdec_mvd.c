@@ -62,8 +62,10 @@ static bool mvd_open(VDec *d, u32 w, u32 h, size_t max_nal, char *err, size_t en
     }
     c->inited = true;
     vdbg_stage = vdbg_in = vdbg_out = vdbg_res = 0;
-    mvdstdGenerateDefaultConfig(&c->cfg, w, h, w, h, NULL, (u32 *)c->nal, (u32 *)c->nal);
-    c->out_bytes = (size_t)((w + 15) & ~15u) * ((h + 15) & ~15u) * 2 + 0x1000;
+    /* H.264 は16x16単位。854x480 なども 864x480 として出力し、表示側で切り抜く */
+    u32 aw = (w + 15) & ~15u, ah = (h + 15) & ~15u;
+    mvdstdGenerateDefaultConfig(&c->cfg, aw, ah, aw, ah, NULL, (u32 *)c->nal, (u32 *)c->nal);
+    c->out_bytes = (size_t)aw * ah * 2 + 0x1000;
     d->ctx = c;
     return true;
 }
