@@ -15,9 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* 画面の赤と青が入れ替わって見えたら、ここを MVD_OUTPUT_BGR565 にする */
+/* MVD の出力形式。GPU_RGB565 テクスチャで赤と青が正しく出るのは BGR565 指定 */
 #ifndef VDEC_MVD_OUTPUT
-#define VDEC_MVD_OUTPUT MVD_OUTPUT_RGB565
+#define VDEC_MVD_OUTPUT MVD_OUTPUT_BGR565
 #endif
 
 volatile u32 vdbg_stage, vdbg_in, vdbg_out, vdbg_res;
