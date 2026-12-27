@@ -15,6 +15,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+/* 実機の切り分け用: 工程 / 投入NAL数 / 出力フレーム数 / 最後のMVD結果 */
+extern volatile u32 vdbg_stage, vdbg_in, vdbg_out, vdbg_res;
+
 enum { VDEC_NEED_MORE = 0, VDEC_FRAME = 1, VDEC_ERROR = -1 };
 
 typedef struct VDec VDec;

@@ -20,6 +20,8 @@
 #define VDEC_MVD_OUTPUT MVD_OUTPUT_RGB565
 #endif
 
+volatile u32 vdbg_stage, vdbg_in, vdbg_out, vdbg_res;
+
 typedef struct {
     u32           w, h;
     u8           *nal;
@@ -59,6 +61,7 @@ static bool mvd_open(VDec *d, u32 w, u32 h, size_t max_nal, char *err, size_t en
         return false;
     }
     c->inited = true;
+    vdbg_stage = vdbg_in = vdbg_out = vdbg_res = 0;
     mvdstdGenerateDefaultConfig(&c->cfg, w, h, w, h, NULL, (u32 *)c->nal, (u32 *)c->nal);
     c->out_bytes = (size_t)((w + 15) & ~15u) * ((h + 15) & ~15u) * 2 + 0x1000;
     d->ctx = c;
@@ -81,8 +84,10 @@ static int mvd_feed(VDec *d, size_t len) {
     if (len == 0 || len > c->cap) return VDEC_ERROR;
     GSPGPU_FlushDataCache(c->nal, (u32)len);
     MVDSTD_ProcessNALUnitOut out;
+    vdbg_stage = 1; /* NAL処理中 */
     Result r = mvdstdProcessVideoFrame(c->nal, len, 0, &out);
     c->last = r;
+    vdbg_stage = 0; vdbg_in++; vdbg_res = (u32)r;
     if (!MVD_CHECKNALUPROC_SUCCESS(r)) return VDEC_ERROR;
     if (r == MVD_STATUS_PARAMSET || r == MVD_STATUS_INCOMPLETEPROCESSING) return VDEC_NEED_MORE;
     return VDEC_FRAME;
@@ -91,8 +96,19 @@ static int mvd_feed(VDec *d, size_t len) {
 static bool mvd_render(VDec *d, void *dst) {
     MvdCtx *c = (MvdCtx *)d->ctx;
     c->cfg.physaddr_outdata0 = osConvertVirtToPhys(dst);
-    Result r = mvdstdRenderVideoFrame(&c->cfg, true);
+    /* wait=true は BUSY の間ずっと戻らないので、約1秒で打ち切る */
+    Result r;
+    vdbg_stage = 2; /* 映像出力中 */
+    u64 t0 = osGetTime();
+    for (;;) {
+        r = mvdstdRenderVideoFrame(&c->cfg, false);
+        if (r != MVD_STATUS_BUSY || osGetTime() - t0 > 1000) break;
+        svcSleepThread(1000 * 1000);
+    }
     c->last = r;
+    vdbg_res = (u32)r;
+    vdbg_stage = 0;
+    if (r == MVD_STATUS_OK) vdbg_out++;
     return r == MVD_STATUS_OK;
 }
 

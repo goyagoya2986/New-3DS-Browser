@@ -202,7 +202,15 @@ static void decode_main(void *arg) {
                 LightLock_Lock(&p->lock);
                 bool stale = (p->seek_gen != my_gen);
                 LightLock_Unlock(&p->lock);
-                if (ok && !stale) {
+                if (!ok) {
+                    char e[96];
+                    d->ops->last_error(d, e, sizeof e);
+                    snprintf(err, sizeof err, "映像の出力に失敗: %s", e);
+                    fp_release(&p->pool, f);
+                    fail(p, err);
+                    break;
+                }
+                if (!stale) {
                     f->pts_ms = pts;
                     fp_submit_ready(&p->pool, f);
                 } else {
