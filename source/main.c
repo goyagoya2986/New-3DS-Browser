@@ -1236,7 +1236,7 @@ static void play_video(const char *url) {
                  (unsigned)(pos / 60000), (unsigned)(pos / 1000 % 60),
                  (unsigned)(dur / 60000), (unsigned)(dur / 1000 % 60), player_buffer_percent(pl));
         if (st == PL_ERROR) player_error_text(pl, err, sizeof err);
-        if (tex_failed) snprintf(err, sizeof err, "映像テクスチャを作れません");
+        if (tex_failed && !err[0]) snprintf(err, sizeof err, "映像テクスチャを作れません");
 
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C2D_TextBufClear(tb);
@@ -1254,6 +1254,11 @@ static void play_video(const char *url) {
         snprintf(dbg, sizeof dbg, "工程%lu 入力%lu 出力%lu 結果%05lX", (unsigned long)vdbg_stage,
                  (unsigned long)vdbg_in, (unsigned long)vdbg_out, (unsigned long)vdbg_res);
         video_text(tb, dbg, 20.0f, 82.0f);
+        u32 vw = 0, vh = 0;
+        if (player_video_size(pl, &vw, &vh)) {
+            snprintf(dbg, sizeof dbg, "動画サイズ %lux%lu", (unsigned long)vw, (unsigned long)vh);
+            video_text(tb, dbg, 20.0f, 14.0f);
+        }
         snprintf(dbg, sizeof dbg, "linear空き %uKB  アプリ領域 %uMB", (unsigned)(linearSpaceFree() >> 10),
                  (unsigned)(osGetMemRegionSize(MEMREGION_APPLICATION) >> 20));
         video_text(tb, dbg, 20.0f, 38.0f);
