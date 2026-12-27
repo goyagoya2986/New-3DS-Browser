@@ -8,7 +8,7 @@ TARGET  := browser
 SOURCES := source
 BUILD   := build
 
-SRC     := $(wildcard $(SOURCES)/*.c $(SOURCES)/video/*.c)
+SRC     := $(wildcard $(SOURCES)/*.c $(SOURCES)/video/*.c $(SOURCES)/aac/libfaad/*.c)
 OBJ     := $(SRC:.c=.o)
 
 PORTLIBS_3DS := $(DEVKITPRO)/portlibs/3ds
@@ -16,7 +16,7 @@ CTRULIB      := $(DEVKITPRO)/libctru
 
 ARCH    := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 CFLAGS  := -g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH) \
-           -D__3DS__ -Ilibwebp -Ilibwebp/src -I$(PORTLIBS_3DS)/include -I$(CTRULIB)/include
+           -D__3DS__ -Isource/aac/include -Ilibwebp -Ilibwebp/src -I$(PORTLIBS_3DS)/include -I$(CTRULIB)/include
 LDFLAGS := -specs=3dsx.specs -g $(ARCH) \
            -L$(PORTLIBS_3DS)/lib -L$(CTRULIB)/lib
 LIBS    := -lcitro2d -lcitro3d -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lwebp -lctru -lm
@@ -27,6 +27,10 @@ all: $(TARGET).3dsx
 
 $(TARGET).elf: $(OBJ)
 	$(CC) $(LDFLAGS) $(OBJ) $(LIBS) -o $@
+
+# 音声デコーダ FAAD2 (GPLv2+) 用の設定
+$(SOURCES)/aac/libfaad/%.o: CFLAGS += -DHAVE_INTTYPES_H=1 -DHAVE_STRING_H=1 -DHAVE_STRINGS_H=1 \
+    -DHAVE_MEMCPY=1 -DHAVE_SYS_TYPES_H=1 -DHAVE_SYS_STAT_H=1 -DHAVE_LRINTF=1 -DPACKAGE_VERSION=\"2.11\" -w
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
