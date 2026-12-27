@@ -7,7 +7,7 @@
  *    ffmpeg -movflags +faststart で先頭に置いたほうが接続が1回少ない。
  *  - 外部入力なので全フィールドを境界チェックしている。不正なら false とエラー文字列。
  *  - 対応: avc1 + avcC / チャンクは stco/co64(4GB未満) / stss / stts / stsz / stsc
- *  - 非対応: Bフレーム(ctts が一定でない) / avc3 / フラグメントMP4 / 音声(今は読み飛ばすだけ)
+ *  - 非対応: Bフレーム(ctts が一定でない) / avc3 / フラグメントMP4 / AAC以外の音声(無音になる)
  */
 #ifndef VIDEO_DEMUX_MP4_H
 #define VIDEO_DEMUX_MP4_H
@@ -34,6 +34,11 @@ typedef struct {
     int  ps_count;
     u8  *ps[MP4_MAX_PS];   /* SPS/PPS の NAL 本体(開始コードなし) */
     u16  ps_len[MP4_MAX_PS];
+    /* AAC音声(無ければ a_n=0) */
+    u32  a_n, a_timescale, a_max;
+    u32 *a_off, *a_size, *a_dts;
+    u8   asc[64];          /* AudioSpecificConfig */
+    u8   asc_len;
 } Mp4;
 
 /* moov ボックスの「中身」を解析する(単体テスト/ファジング用に公開) */

@@ -14,6 +14,7 @@
 #include "frame_pool.h"
 #include "http_stream.h"
 #include "vdec.h"
+#include "audio.h"
 
 typedef enum {
     PL_OPENING = 0,   /* 接続〜moov 解析〜デコーダ初期化 */
@@ -30,6 +31,7 @@ typedef struct {
     int            frame_slots;    /* フレームプールの枚数(3〜16)。既定4 */
     int            preroll_frames; /* 再生開始前に溜める枚数。既定2 */
     int            decode_core;    /* デコードスレッドのコア。-1=既定 */
+    const AudioOps *audio;    /* NULL なら無音 */
 } PlayerConfig;
 
 typedef struct Player Player;
@@ -47,6 +49,7 @@ u32     player_duration_ms(Player *p);                           /* OPENING 中�
 bool    player_video_size(Player *p, u32 *w, u32 *h);            /* 判明後 true */
 int     player_buffer_percent(Player *p);                        /* 受信バッファの充填率 */
 void    player_error_text(Player *p, char *out, size_t n);
+void player_audio_text(Player *p, char *out, size_t n); /* 音声の状態 */
 HttpStream *player_stream(Player *p);                            /* 診断表示用 */
 
 /* UIスレッドから毎フレーム呼ぶ。now_ms は osGetTime() 由来の単調な時刻。

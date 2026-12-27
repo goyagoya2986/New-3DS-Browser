@@ -49,6 +49,7 @@ static bool find_box(Rd parent, u32 want, Rd *out) {
 
 void mp4_free(Mp4 *m) {
     free(m->off); free(m->size); free(m->dts); free(m->sync);
+    free(m->a_off); free(m->a_size); free(m->a_dts);
     for (int i = 0; i < m->ps_count; i++) free(m->ps[i]);
     memset(m, 0, sizeof *m);
 }
@@ -125,12 +126,13 @@ typedef struct {
     bool has_stss, has_stco, has_co64, has_ctts;
 } Tables;
 
-static bool parse_trak_tables(Rd trak, Mp4 *m, Tables *t, bool *is_video, char *err, size_t en) {
+static bool parse_trak_tables(Rd trak, Mp4 *m, Tables *t, int *kind, char *err, size_t en) {
     Rd mdia, hdlr, mdhd, minf, stbl;
-    *is_video = false;
+    *kind = 0;
     if (!find_box(trak, FOURCC('m', 'd', 'i', 'a'), &mdia)) return true;     /* 映像でないtrakは無視 */
     if (!find_box(mdia, FOURCC('h', 'd', 'l', 'r'), &hdlr) || rd_left(&hdlr) < 12) return true;
-    if (be32(hdlr.p + 8) != FOURCC('v', 'i', 'd', 'e')) return true;
+    u32 handler = be32(hdlr.p + 8);
+    if (handler != FOURCC('v', 'i', 'd', 'e') && handler != FOURCC('s', 'o', 'u', 'n')) return true;
     if (!find_box(mdia, FOURCC('m', 'd', 'h', 'd'), &mdhd) || rd_left(&mdhd) < 20) { set_err(err, en, "mdhd が無い"); return false; }
     u32 ver = mdhd.p[0];
     u64 dur;
@@ -160,7 +162,7 @@ static bool parse_trak_tables(Rd trak, Mp4 *m, Tables *t, bool *is_video, char *
     t->has_co64 = find_box(stbl, FOURCC('c', 'o', '6', '4'), &t->co64);
     t->has_ctts = find_box(stbl, FOURCC('c', 't', 't', 's'), &t->ctts);
     if (!t->has_stco && !t->has_co64) { set_err(err, en, "チャンクオフセット表が無い"); return false; }
-    *is_video = true;
+    *kind = handler == FOURCC('v', 'i', 'd', 'e') ? 1 : 2;
     return true;
 }
 
@@ -259,6 +261,49 @@ static bool build_tables(Mp4 *m, const Tables *t, char *err, size_t en) {
     return true;
 }
 
+/* esds の記述子長(可変長) */
+static size_t desc_len(const u8 **p, const u8 *end) {
+    size_t v = 0;
+    for (int i = 0; i < 4 && *p < end; i++) {
+        u8 c = *(*p)++;
+        v = (v << 7) | (c & 0x7F);
+        if (!(c & 0x80)) break;
+    }
+    return v;
+}
+
+/* stsd の mp4a から AudioSpecificConfig を取り出す */
+static bool parse_mp4a(Mp4 *m, Rd b) {
+    if (rd_left(&b) < 8) return false;
+    Rd ent = { b.p + 8, b.end };
+    u32 type;
+    Rd body;
+    if (!box_next(&ent, &type, &body) || type != FOURCC('m', 'p', '4', 'a') || rd_left(&body) < 28) return false;
+    size_t skip = be16(body.p + 8) == 1 ? 44 : 28;
+    if (rd_left(&body) < skip) return false;
+    Rd inner = { body.p + skip, body.end }, es;
+    if (!find_box(inner, FOURCC('e', 's', 'd', 's'), &es) || rd_left(&es) < 6) return false;
+    const u8 *p = es.p + 4, *end = es.end;
+    if (*p++ != 0x03) return false;
+    desc_len(&p, end);
+    if (end - p < 3) return false;
+    u8 flags = p[2];
+    p += 3;
+    if (flags & 0x80) p += 2;
+    if (flags & 0x40) { if (p >= end) return false; p += 1 + *p; }
+    if (flags & 0x20) p += 2;
+    if (p >= end || *p++ != 0x04) return false;
+    desc_len(&p, end);
+    if (end - p < 13) return false;
+    p += 13;
+    if (p >= end || *p++ != 0x05) return false;
+    size_t n = desc_len(&p, end);
+    if (n < 2 || n > sizeof m->asc || n > (size_t)(end - p)) return false;
+    memcpy(m->asc, p, n);
+    m->asc_len = (u8)n;
+    return true;
+}
+
 bool mp4_parse_moov(Mp4 *m, const u8 *data, size_t len, char *err, size_t en) {
     memset(m, 0, sizeof *m);
     Rd moov = { data, data + len }, body;
@@ -267,12 +312,27 @@ bool mp4_parse_moov(Mp4 *m, const u8 *data, size_t len, char *err, size_t en) {
     while (box_next(&moov, &type, &body)) {
         if (type != FOURCC('t', 'r', 'a', 'k')) continue;
         Tables t;
-        bool is_video;
-        if (!parse_trak_tables(body, m, &t, &is_video, err, en)) { mp4_free(m); return false; }
-        if (!is_video) continue;
-        if (!parse_stsd(m, t.stsd, err, en) || !build_tables(m, &t, err, en)) { mp4_free(m); return false; }
-        found = true;
-        break;
+        Mp4 tr;
+        memset(&tr, 0, sizeof tr);
+        int kind;
+        if (!parse_trak_tables(body, &tr, &t, &kind, err, en)) { mp4_free(m); return false; }
+        if (kind == 1 && !found) {
+            m->timescale = tr.timescale;
+            m->duration_ms = tr.duration_ms;
+            if (!parse_stsd(m, t.stsd, err, en) || !build_tables(m, &t, err, en)) { mp4_free(m); return false; }
+            found = true;
+        } else if (kind == 2 && !m->a_n && parse_mp4a(m, t.stsd)) {
+            char ignore[64];                      /* 音声が壊れていても映像は再生する */
+            if (build_tables(&tr, &t, ignore, sizeof ignore)) {
+                m->a_n = tr.nsamples;
+                m->a_timescale = tr.timescale;
+                m->a_max = tr.max_sample;
+                m->a_off = tr.off; m->a_size = tr.size; m->a_dts = tr.dts;
+                free(tr.sync);
+            } else {
+                mp4_free(&tr);
+            }
+        }
     }
     if (!found) { set_err(err, en, "映像トラックが見つからない"); mp4_free(m); return false; }
     if (m->width == 0 || m->height == 0) { set_err(err, en, "解像度が0"); mp4_free(m); return false; }
