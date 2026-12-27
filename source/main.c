@@ -1201,6 +1201,7 @@ static void play_video(const char *url) {
 
     VideoTex vt;
     memset(&vt, 0, sizeof vt);
+    vdbg_in = vdbg_out = vdbg_res = 0;
     bool tex_failed = false;
 
     while (aptMainLoop()) {
@@ -1253,6 +1254,9 @@ static void play_video(const char *url) {
         snprintf(dbg, sizeof dbg, "工程%lu 入力%lu 出力%lu 結果%05lX", (unsigned long)vdbg_stage,
                  (unsigned long)vdbg_in, (unsigned long)vdbg_out, (unsigned long)vdbg_res);
         video_text(tb, dbg, 20.0f, 82.0f);
+        snprintf(dbg, sizeof dbg, "linear空き %uKB  アプリ領域 %uMB", (unsigned)(linearSpaceFree() >> 10),
+                 (unsigned)(osGetMemRegionSize(MEMREGION_APPLICATION) >> 20));
+        video_text(tb, dbg, 20.0f, 38.0f);
         C2D_DrawRectSolid(20.0f, 114.0f, 0.0f, 280.0f, 12.0f, C2D_Color32(80, 80, 90, 255));
         if (dur) C2D_DrawRectSolid(20.0f, 114.0f, 0.0f, 280.0f * (pos > dur ? dur : pos) / dur, 12.0f,
                                    C2D_Color32(80, 170, 255, 255));
