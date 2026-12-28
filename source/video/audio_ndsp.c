@@ -2,6 +2,7 @@
 #include "audio.h"
 #include <neaacdec.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define NBUF     128                 /* 約3秒分 */
@@ -18,7 +19,59 @@ static bool           g_ndsp;
 volatile bool adbg_tone;
 volatile u32  adbg_rate, adbg_ch, adbg_peak, adbg_frames, adbg_errors, adbg_rc;
 
+/* 調査用: 解読した音(WAV)と元のAAC(ADTS)の先頭を SD に保存する */
+#define DUMP_PCM (1024 * 1024)
+#define DUMP_AAC (192 * 1024)
+static u8 *d_pcm, *d_aac;
+static size_t d_pn, d_an;
+static u8 d_asc[2];
+
+static void dump_frame(const u8 *f, size_t n) {
+    if (!d_aac || d_an + n + 7 > DUMP_AAC) return;
+    u32 obj = d_asc[0] >> 3, sfi = ((d_asc[0] & 7u) << 1) | (d_asc[1] >> 7), cc = (d_asc[1] >> 3) & 15u;
+    u32 len = (u32)n + 7, prof = (obj >= 1 && obj <= 4) ? obj - 1 : 1;
+    u8 *h = d_aac + d_an;
+    h[0] = 0xFF; h[1] = 0xF1;
+    h[2] = (u8)((prof << 6) | (sfi << 2) | (cc >> 2));
+    h[3] = (u8)(((cc & 3) << 6) | (len >> 11));
+    h[4] = (u8)(len >> 3);
+    h[5] = (u8)(((len & 7) << 5) | 0x1F);
+    h[6] = 0xFC;
+    memcpy(h + 7, f, n);
+    d_an += len;
+}
+
+static void put32(u8 *p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24); }
+
+static void dump_save(void) {
+    if (d_pcm && d_pn && g_ch && g_rate) {
+        FILE *f = fopen("sdmc:/3ds/audio_debug.wav", "wb");
+        if (f) {
+            u8 h[44] = "RIFF....WAVEfmt ";
+            put32(h + 4, (u32)d_pn + 36);
+            put32(h + 16, 16);
+            put32(h + 20, 1u | ((u32)g_ch << 16));
+            put32(h + 24, g_rate);
+            put32(h + 28, g_rate * (u32)g_ch * 2);
+            put32(h + 32, ((u32)g_ch * 2) | (16u << 16));
+            memcpy(h + 36, "data", 4);
+            put32(h + 40, (u32)d_pn);
+            fwrite(h, 1, sizeof h, f);
+            fwrite(d_pcm, 1, d_pn, f);
+            fclose(f);
+        }
+    }
+    if (d_aac && d_an) {
+        FILE *f = fopen("sdmc:/3ds/audio_debug.aac", "wb");
+        if (f) { fwrite(d_aac, 1, d_an, f); fclose(f); }
+    }
+    free(d_pcm); free(d_aac);
+    d_pcm = d_aac = NULL;
+    d_pn = d_an = 0;
+}
+
 static void ao_close(void) {
+    dump_save();
     if (g_ndsp) { ndspChnWaveBufClear(0); ndspExit(); g_ndsp = false; }
     if (g_dec) { NeAACDecClose(g_dec); g_dec = NULL; }
     if (g_mem) { linearFree(g_mem); g_mem = NULL; }
@@ -53,6 +106,11 @@ static bool ao_open(const u8 *asc, size_t n, char *err, size_t en) {
     g_next = 0;
     g_ch = 0;
     g_rate = 0;
+    d_asc[0] = asc[0];
+    d_asc[1] = n > 1 ? asc[1] : 0;
+    d_pcm = (u8 *)malloc(DUMP_PCM);
+    d_aac = (u8 *)malloc(DUMP_AAC);
+    d_pn = d_an = 0;
     adbg_tone = false;
     adbg_rate = adbg_ch = adbg_peak = adbg_frames = adbg_errors = adbg_rc = 0;
     return true;
@@ -69,6 +127,7 @@ static int ao_free_slots(void) {
 static void ao_push(const u8 *frame, size_t n, u32 pts) {
     if (!g_ndsp || !slot_free(g_next)) return;
     NeAACDecFrameInfo info;
+    dump_frame(frame, n);
     void *pcm = NeAACDecDecode(g_dec, &info, (unsigned char *)frame, (unsigned long)n);
     if (info.error) { adbg_errors++; adbg_rc = info.error; }
     if (info.error || !pcm || !info.samples || info.channels < 1 || info.channels > 2) return;
@@ -86,6 +145,7 @@ static void ao_push(const u8 *frame, size_t n, u32 pts) {
     if (info.channels != g_ch) return;
     u8 *dst = g_mem + (size_t)g_next * BUF_SIZE;
     memcpy(dst, pcm, bytes);
+    if (d_pcm && d_pn + bytes <= DUMP_PCM) { memcpy(d_pcm + d_pn, pcm, bytes); d_pn += bytes; }
 
     s16 *out = (s16 *)dst;
     u32 peak = 0;
