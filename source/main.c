@@ -1212,6 +1212,8 @@ static void play_video(const char *url) {
         u32 kd = hidKeysDown();
         if (kd & KEY_B) break;
         if (kd & KEY_X) adbg_tone = !adbg_tone;
+        if ((kd & KEY_DUP) && audio_gain < 8) audio_gain++;
+        if ((kd & KEY_DDOWN) && audio_gain > 1) audio_gain--;
         u32 pos = player_position_ms(pl), dur = player_duration_ms(pl);
         if (kd & KEY_A) player_set_paused(pl, !player_paused(pl));
         if (dur) {
@@ -1277,6 +1279,8 @@ static void play_video(const char *url) {
         if (dur) C2D_DrawRectSolid(20.0f, 114.0f, 0.0f, 280.0f * (pos > dur ? dur : pos) / dur, 12.0f,
                                    C2D_Color32(80, 170, 255, 255));
         video_text(tb, "A: 再生/停止  十字左右: 10秒  B: 戻る", 20.0f, 160.0f);
+        snprintf(dbg, sizeof dbg, "十字上下: 音量 x%lu", (unsigned long)audio_gain);
+        video_text(tb, dbg, 20.0f, 176.0f);
         for (size_t i = 0, row = 0, len = strlen(err); i < len && row < 3; row++) {
             size_t n = len - i > 45 ? 45 : len - i;
             while (i + n < len && ((unsigned char)err[i + n] & 0xC0) == 0x80) n--;
