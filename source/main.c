@@ -1211,6 +1211,7 @@ static void play_video(const char *url) {
         hidScanInput();
         u32 kd = hidKeysDown();
         if (kd & KEY_B) break;
+        if (kd & KEY_X) adbg_tone = !adbg_tone;
         u32 pos = player_position_ms(pl), dur = player_duration_ms(pl);
         if (kd & KEY_A) player_set_paused(pl, !player_paused(pl));
         if (dur) {
@@ -1261,6 +1262,10 @@ static void play_video(const char *url) {
         char amsg[96];
         player_audio_text(pl, amsg, sizeof amsg);
         video_text(tb, amsg, 20.0f, 134.0f);
+        snprintf(dbg, sizeof dbg, "音 %luHz %luch 最大%lu 数%lu 誤%lu(%lu)%s", (unsigned long)adbg_rate,
+                 (unsigned long)adbg_ch, (unsigned long)adbg_peak, (unsigned long)adbg_frames,
+                 (unsigned long)adbg_errors, (unsigned long)adbg_rc, adbg_tone ? " テスト音" : "");
+        video_text(tb, dbg, 8.0f, 200.0f);
         if (player_video_size(pl, &vw, &vh)) {
             snprintf(dbg, sizeof dbg, "動画サイズ %lux%lu", (unsigned long)vw, (unsigned long)vh);
             video_text(tb, dbg, 20.0f, 14.0f);
