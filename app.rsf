@@ -42,6 +42,9 @@ AccessControlInfo:
   CpuSpeed                : 804MHz
   EnableL2Cache           : true
   CanAccessCore2          : true
+  # DSP のメモリ。無いと ndsp(音声)が書き込んだ瞬間に data abort になる
+  IORegisterMapping:
+   - 1ff00000-1ff7ffff
   IdealProcessor          : 0
   AffinityMask            : 1
   Priority                : 16
