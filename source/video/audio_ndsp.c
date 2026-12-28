@@ -15,6 +15,8 @@ static int            g_next;
 static u32            g_rate;
 static int            g_ch;          /* 0: 出力形式は未設定 */
 static bool           g_ndsp;
+volatile bool adbg_tone;
+volatile u32  adbg_rate, adbg_ch, adbg_peak, adbg_frames, adbg_errors, adbg_rc;
 
 static void ao_close(void) {
     if (g_ndsp) { ndspChnWaveBufClear(0); ndspExit(); g_ndsp = false; }
@@ -51,6 +53,8 @@ static bool ao_open(const u8 *asc, size_t n, char *err, size_t en) {
     g_next = 0;
     g_ch = 0;
     g_rate = 0;
+    adbg_tone = false;
+    adbg_rate = adbg_ch = adbg_peak = adbg_frames = adbg_errors = adbg_rc = 0;
     return true;
 }
 
@@ -66,6 +70,7 @@ static void ao_push(const u8 *frame, size_t n, u32 pts) {
     if (!g_ndsp || !slot_free(g_next)) return;
     NeAACDecFrameInfo info;
     void *pcm = NeAACDecDecode(g_dec, &info, (unsigned char *)frame, (unsigned long)n);
+    if (info.error) { adbg_errors++; adbg_rc = info.error; }
     if (info.error || !pcm || !info.samples || info.channels < 1 || info.channels > 2) return;
     size_t bytes = info.samples * 2;
     if (bytes > BUF_SIZE) return;
@@ -81,6 +86,27 @@ static void ao_push(const u8 *frame, size_t n, u32 pts) {
     if (info.channels != g_ch) return;
     u8 *dst = g_mem + (size_t)g_next * BUF_SIZE;
     memcpy(dst, pcm, bytes);
+
+    s16 *out = (s16 *)dst;
+    u32 peak = 0;
+    for (u32 i = 0; i < info.samples; i++) {
+        u32 a = (u32)(out[i] < 0 ? -out[i] : out[i]);
+        if (a > peak) peak = a;
+    }
+    adbg_peak = peak;
+    adbg_rate = g_rate;
+    adbg_ch = (u32)g_ch;
+    adbg_frames++;
+    if (adbg_tone) {
+        /* 解読結果の代わりに、小さめの四角っぽくない三角波(約440Hz)を流す */
+        static u32 phase;
+        for (u32 i = 0; i < info.samples; i += info.channels) {
+            phase += (u32)(440ull * 0x100000000ull / g_rate);
+            u32 x = phase >> 16;
+            s16 v = (s16)(((x < 32768 ? (s32)x : 65535 - (s32)x) - 16384) / 4);
+            for (u32 c = 0; c < info.channels; c++) out[i + c] = v;
+        }
+    }
     DSP_FlushDataCache(dst, (u32)bytes);
     memset(&g_wb[g_next], 0, sizeof g_wb[0]);
     g_wb[g_next].data_vaddr = dst;

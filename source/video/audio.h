@@ -16,4 +16,8 @@ typedef struct AudioOps {
 } AudioOps;
 
 extern const AudioOps audio_ndsp_ops;
+
+/* 切り分け用: テスト音への切り替えと、解読結果の数値 */
+extern volatile bool adbg_tone;
+extern volatile u32 adbg_rate, adbg_ch, adbg_peak, adbg_frames, adbg_errors, adbg_rc;
 #endif
