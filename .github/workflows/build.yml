@@ -142,17 +142,18 @@ jobs:
             install -m 755 "$(find bannertool-build -type f -name bannertool | head -n 1)" /usr/local/bin/bannertool
           fi
 
-      # ★追加：COMMON.glb と banner_audio.wav から公式ツールで3Dバナーを生成
-      - name: Generate 3D banner.bnr from COMMON.glb
+            - name: Generate 3D banner.bnr from COMMON.glb
         working-directory: ${{ env.SRC_DIR }}
         run: |
           if [ -f "COMMON.glb" ] && [ -f "banner_audio.wav" ]; then
-            git clone --depth 1 https://github.com
+           REPO_URL="https://github.com""hax0kartik/pycgfx.git"
+            git clone --depth 1 "$REPO_URL"
             pip3 install --break-system-packages gltflib pillow numpy
             python3 pycgfx/main.py COMMON.glb
             bannertool makebanner -ci COMMON.cgfx -a banner_audio.wav -o banner.bnr
             rm -rf pycgfx
           fi
+
 
       - name: Build
         working-directory: ${{ env.SRC_DIR }}
