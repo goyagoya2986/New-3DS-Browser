@@ -39,13 +39,15 @@ APP_TITLE   := 3DS Browser
 APP_AUTHOR  := ごーや
 APP_ICON    := icon.png
 APP_BANNER  := banner_src.png
+# カーソルを合わせた時の音(3秒以内, 16bit WAV)
+APP_SOUND   := banner_audio.wav
 
 cia: $(TARGET).elf
-	python3 -c 'import wave, math, struct; from PIL import Image; icon = Image.open("$(APP_ICON)").convert("RGBA"); icon.resize((48, 48), Image.Resampling.LANCZOS).save("icon_48.png"); img = Image.new("RGBA", (256, 128), (30, 35, 45, 255)); big = Image.open("$(APP_BANNER)").convert("RGBA").resize((120, 120), Image.Resampling.LANCZOS); img.paste(big, (68, 4), big); img.save("banner.png"); w = wave.open("chime.wav", "wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(22050); frames = b"".join(struct.pack("<h", int(12000 * math.exp(-5 * (i/22050)) * math.sin(2 * math.pi * (880 if i < 2205 else 1318.5) * (i/22050)))) for i in range(6615)); w.writeframes(frames); w.close()'
-	bannertool makebanner -i banner.png -a chime.wav -o banner.bnr
+	python3 -c 'from PIL import Image; icon = Image.open("$(APP_ICON)").convert("RGBA"); icon.resize((48, 48), Image.Resampling.LANCZOS).save("icon_48.png"); img = Image.new("RGBA", (256, 128), (30, 35, 45, 255)); big = Image.open("$(APP_BANNER)").convert("RGBA").resize((120, 120), Image.Resampling.LANCZOS); img.paste(big, (68, 4), big); img.save("banner.png")'
+	bannertool makebanner -i banner.png -a $(APP_SOUND) -o banner.bnr
 	bannertool makesmdh -s "$(APP_TITLE)" -l "$(APP_TITLE)" -p "$(APP_AUTHOR)" -i icon_48.png -o icon.icn
 	makerom -f cia -o $(TARGET).cia -elf $(TARGET).elf -rsf app.rsf -banner banner.bnr -icon icon.icn
-	rm -f icon_48.png banner.png chime.wav banner.bnr icon.icn
+	rm -f icon_48.png banner.png banner.bnr icon.icn
 
 clean:
 	rm -f $(OBJ) $(TARGET).elf $(TARGET).3dsx $(TARGET).cia
