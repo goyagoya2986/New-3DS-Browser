@@ -142,7 +142,7 @@ jobs:
             install -m 755 "$(find bannertool-build -type f -name bannertool | head -n 1)" /usr/local/bin/bannertool
           fi
 
-            - name: Generate 3D banner.bnr from COMMON.glb
+      - name: Generate 3D banner.bnr from COMMON.glb
         working-directory: ${{ env.SRC_DIR }}
         run: |
           if [ -f "COMMON.glb" ] && [ -f "banner_audio.wav" ]; then
