@@ -102,8 +102,8 @@ jobs:
           patch -p"${PATCH_STRIP}" < "../$patch_file"
 
       - name: Install the libraries
-        run: dkp-pacman -Syu --noconfirm --needed ${DKP_PACKAGES}
-
+        run: |
+          dkp-pacman -Syu --noconfirm --needed ${DKP_PACKAGES} || echo "⚠️ dkp-pacmanの同期に失敗しましたが、コンテナ内の既存ライブラリで続行します。"
       - name: Decide whether makerom and bannertool are needed
         run: |
           need=no
