@@ -52,6 +52,13 @@ u32 __ctru_heap_size = 48 * 1024 * 1024;
 #define COL_TBP   C2D_Color32(30, 40, 75, 255)
 #define COL_TBTX  C2D_Color32(255, 255, 255, 255)
 #define COL_DANGER C2D_Color32(185, 50, 50, 255)
+#define COL_KBBG   C2D_Color32(209, 213, 222, 255)
+#define COL_KBKEY  C2D_Color32(255, 255, 255, 255)
+#define COL_KBSUB  C2D_Color32(172, 179, 193, 255)
+#define COL_KBDARK C2D_Color32(135, 140, 152, 255)
+#define COL_KBINK  C2D_Color32(24, 27, 34, 255)
+#define COL_KBACC  C2D_Color32(10, 110, 240, 255)
+#define COL_KBDIM  C2D_Color32(15, 20, 30, 140)
 #define COL_OK    C2D_Color32(35, 130, 70, 255)
 
 /* ---------- 機種別ハードウェア上限設定 ---------- */
@@ -1511,20 +1518,14 @@ static void reload_page(void) {
 }
 
 /* ---------- 自前タッチキーボード (予測変換・ローマ字日本語入力対応) ---------- */
-static const char *kbd_rows_lower[4] = {
-    "1234567890",
-    "qwertyuiop",
-    "asdfghjkl-",
-    "zxcvbnm./_"
-};
-static const char *kbd_rows_upper[4] = {
-    "!@#$%^&*()",
-    "QWERTYUIOP",
-    "ASDFGHJKL:",
-    "ZXCVBNM?=&"
+/* ページ: 0 英小, 1 英大, 2 数字, 3 記号。段の文字数は 10, 10, 7 */
+static const char *kbd_pages[4][3] = {
+    { "qwertyuiop", "asdfghjkl-",      "zxcvbnm" },
+    { "QWERTYUIOP", "ASDFGHJKL_",      "ZXCVBNM" },
+    { "1234567890", "-/:;()_&@=",      ".,?!'%#" },
+    { "[]{}#%^*+=", "_\\|~<>$\"`:",    ".,?!'-@" },
 };
 
-/* 頻出サイト・検索ワード内蔵辞書 */
 static const char *builtin_dict[] = {
     "google.com", "youtube.com", "ja.wikipedia.org", "yahoo.co.jp",
     "x.com", "github.com", "nicovideo.jp", "amazon.co.jp",
@@ -1752,18 +1753,133 @@ static int fetch_jp_candidates(const char *hiragana, char cands[3][CAND_SZ]) {
     return cnt;
 }
 
-static void draw_kbd_rect_btn(float x, float y, float w, float h, const char *label, u32 bg, u32 fg, float scale) {
-    C2D_DrawRectSolid(x, y, 0.0f, w, h, bg);
-    C2D_DrawRectSolid(x, y, 0.0f, w, 1.0f, COL_BORD);
-    C2D_DrawRectSolid(x, y + h - 1.0f, 0.0f, w, 1.0f, COL_BORD);
-    C2D_DrawRectSolid(x, y, 0.0f, 1.0f, h, COL_BORD);
-    C2D_DrawRectSolid(x + w - 1.0f, y, 0.0f, 1.0f, h, COL_BORD);
+/* ---------- ソフトキーボード ---------- */
+/* 0..26 は文字キー、以降は専用ボタン */
+#define KB_NKEYS 27
+enum { KB_CAND0 = KB_NKEYS, KB_CANCEL = KB_NKEYS + 3, KB_LEFT, KB_RIGHT, KB_HTTPS, KB_COM, KB_JP,
+       KB_SHIFT, KB_DEL, KB_NUM, KB_MODE, KB_SLASH, KB_SPACE, KB_DOT, KB_CONV, KB_OK, KB_COUNT };
+
+#define KB_KEY_Y 82
+#define KB_KEY_H 40
+#define KB_REPEAT_WAIT 18 /* 長押しで連続入力が始まるまでのフレーム数 */
+#define KB_REPEAT_STEP 3
+
+/* 長押しで繰り返すボタン(触れた瞬間に効く) */
+static int kbd_repeats(int id) { return id == KB_DEL || id == KB_LEFT || id == KB_RIGHT; }
+
+static char kbd_char(int i, int page) {
+    return i < 20 ? kbd_pages[page][i / 10][i % 10] : kbd_pages[page][2][i - 20];
+}
+
+/* ボタンの位置。描画と当たり判定で同じものを使う(すき間なく敷き詰める) */
+static void kbd_rect(int id, float *x, float *y, float *w, float *h) {
+    if (id < KB_NKEYS) {
+        *x = id < 20 ? (id % 10) * 32.0f : 48.0f + (id - 20) * 32.0f;
+        *y = KB_KEY_Y + (id / 10) * KB_KEY_H; *w = 32; *h = KB_KEY_H;
+    } else if (id < KB_CANCEL) {
+        int c = id - KB_CAND0;
+        *x = c * 107.0f; *y = 32; *w = c == 2 ? 106 : 107; *h = 24;
+    } else if (id < KB_SHIFT) {
+        static const short tx[] = { 0, 44, 88, 132, 216, 272, 320 };
+        int c = id - KB_CANCEL;
+        *x = tx[c]; *y = 56; *w = tx[c + 1] - tx[c]; *h = 26;
+    } else if (id == KB_SHIFT || id == KB_DEL) {
+        *x = id == KB_SHIFT ? 0 : 272; *y = KB_KEY_Y + 2 * KB_KEY_H; *w = 48; *h = KB_KEY_H;
+    } else {
+        static const short bx[] = { 0, 48, 96, 128, 192, 224, 272, 320 };
+        int c = id - KB_NUM;
+        *x = bx[c]; *y = 202; *w = bx[c + 1] - bx[c]; *h = 38;
+    }
+}
+
+static int kbd_hit(int px, int py) {
+    for (int i = 0; i < KB_COUNT; i++) {
+        float x, y, w, h;
+        kbd_rect(i, &x, &y, &w, &h);
+        if (px >= x && px < x + w && py >= y && py < y + h) return i;
+    }
+    return -1;
+}
+
+/* 角丸の四角 */
+static void kbd_round(float x, float y, float w, float h, float r, u32 c) {
+    C2D_DrawRectSolid(x + r, y, 0.0f, w - 2 * r, h, c);
+    C2D_DrawRectSolid(x, y + r, 0.0f, r, h - 2 * r, c);
+    C2D_DrawRectSolid(x + w - r, y + r, 0.0f, r, h - 2 * r, c);
+    C2D_DrawCircleSolid(x + r, y + r, 0.0f, r, c);
+    C2D_DrawCircleSolid(x + w - r, y + r, 0.0f, r, c);
+    C2D_DrawCircleSolid(x + r, y + h - r, 0.0f, r, c);
+    C2D_DrawCircleSolid(x + w - r, y + h - r, 0.0f, r, c);
+}
+
+static void kbd_label(float x, float y, float w, float h, const char *s, u32 fg, float scale) {
     C2D_Text t;
-    if (parse_line(&t, kbdBuf, label)) {
+    if (!s[0] || !parse_line(&t, kbdBuf, s)) return;
+    C2D_TextOptimize(&t);
+    float tw = 0, th = 0;
+    C2D_TextGetDimensions(&t, scale, scale, &tw, &th);
+    if (tw > w - 4) { scale *= (w - 4) / tw; C2D_TextGetDimensions(&t, scale, scale, &tw, &th); }
+    C2D_DrawText(&t, C2D_WithColor, x + (w - tw) / 2.0f, y + (h - th) / 2.0f, 0.0f, scale, scale, fg);
+}
+
+static void kbd_button(int id, const char *label, u32 bg, u32 fg, float scale, int lit) {
+    float x, y, w, h;
+    kbd_rect(id, &x, &y, &w, &h);
+    kbd_round(x + 2, y + 3, w - 4, h - 4, 4, COL_KBDARK); /* 影 */
+    kbd_round(x + 2, y + 2, w - 4, h - 5, 4, lit ? COL_KBACC : bg);
+    kbd_label(x, y, w, h - 1, label, lit ? COL_KBKEY : fg, scale);
+}
+
+/* s を幅 maxw で折り返し、末尾の最大 maxl 行を描く。戻り値は描いた行数。
+   draw が 0 のときは行数を数えるだけ */
+static int kbd_wrapped(const char *s, float x, float y, float maxw, float sz, float lh, int maxl, int draw, int cur) {
+    int start[600], n = 1, len = (int)strlen(s);
+    float w = 0;
+    start[0] = 0;
+    for (int i = 0; i < len;) {
+        int l;
+        unsigned cp = utf8_dec(s + i, &l);
+        float cw = cp_width(cp) * sz;
+        if (w + cw > maxw && w > 0 && n < 599) { start[n++] = i; w = 0; }
+        w += cw;
+        i += l;
+    }
+    start[n] = len;
+    int cl = 0;
+    while (cl + 1 < n && start[cl + 1] <= cur) cl++;
+    int first = cl >= maxl ? cl - maxl + 1 : 0;
+    int last = first + maxl < n ? first + maxl : n;
+    for (int k = first; draw && k < last; k++) {
+        char line[520];
+        snprintf(line, sizeof line, "%.*s", start[k + 1] - start[k], s + start[k]);
+        C2D_Text t;
+        if (parse_line(&t, kbdBuf, line)) {
+            C2D_TextOptimize(&t);
+            C2D_DrawText(&t, C2D_WithColor, x, y + (k - first) * lh, 0.0f, sz, sz, COL_KBINK);
+        }
+    }
+    return last - first;
+}
+
+/* 1行だけの欄: カーソルの手前が必ず見えるように左右をずらして描く */
+static void kbd_line(const char *s, int cur, float x, float y, float maxw, float sz) {
+    int from = 0, to, len = (int)strlen(s), l;
+    float w = text_w(s, cur < len ? cur + 1 : len, sz);
+    while (w > maxw && from < cur) {
+        w -= cp_width(utf8_dec(s + from, &l)) * sz;
+        from += l;
+    }
+    w = 0;
+    for (to = from; to < len; to += l) {
+        w += cp_width(utf8_dec(s + to, &l)) * sz;
+        if (w > maxw) break;
+    }
+    char line[520];
+    snprintf(line, sizeof line, "%.*s", to - from, s + from);
+    C2D_Text t;
+    if (parse_line(&t, kbdBuf, line)) {
         C2D_TextOptimize(&t);
-        float tw = 0, th = 0;
-        C2D_TextGetDimensions(&t, scale, scale, &tw, &th);
-        C2D_DrawText(&t, C2D_WithColor, x + (w - tw) / 2.0f, y + (h - th) / 2.0f, 0.0f, scale, scale, fg);
+        C2D_DrawText(&t, C2D_WithColor, x, y, 0.0f, sz, sz, COL_KBINK);
     }
 }
 
@@ -1774,10 +1890,17 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
     buf[0] = 0;
     if (init && *init) snprintf(buf, sizeof buf, "%s", init);
 
-    /* 0:英小文字, 1:英大文字/記号, 2:かな(ローマ字入力) */
+    /* 0:英数, 1:かな(ローマ字入力) */
     int input_mode = 0;
-    int result = 0;
-    int prev_touch = 0;
+    int shift = 0;            /* 英字の大文字 0:なし, 1:次の1文字だけ, 2:固定 */
+    int num = 0;              /* 0:英字, 1:数字, 2:記号 */
+    char tail[512] = "";      /* カーソルより右の文字列。buf はカーソルより左 */
+    int result = 0, done = 0;
+    int blocked = 1;          /* 開いた時点で触れている指(スワイプ)は離すまで無視 */
+    int touching = 0;
+    int press = -1;           /* 指が乗っているボタン */
+    int flash = -1, flash_t = 0; /* 離した直後もしばらく光らせる */
+    int del_t = 0, y_t = 0;
     char cands[3][CAND_SZ];
     int n_cands = build_local_candidates(buf, cands);
     size_t fixed_len = strlen(buf); /* ここまでは確定済み(再変換しない) */
@@ -1788,91 +1911,126 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
     char last_buf[512];
     snprintf(last_buf, sizeof last_buf, "%s", buf);
 
-    while (aptMainLoop()) {
+    while (!done && aptMainLoop()) {
         hidScanInput();
         u32 kd = hidKeysDown();
         u32 kh = hidKeysHeld();
+        int del = 0, move = 0, act = -1;
+        size_t cap = sizeof buf - strlen(tail); /* buf に使える長さ */
 
         if (kd & KEY_A) { result = 1; break; }
         if (kd & KEY_B) { result = 0; break; }
-        if (kd & KEY_Y) {
+        if (kd & KEY_X) input_mode = !input_mode;
+        if (kd & KEY_DLEFT) move = -1;
+        if (kd & KEY_DRIGHT) move = 1;
+        if (kd & KEY_R) do_convert = 1;
+        if (kh & KEY_Y) {
+            if ((kd & KEY_Y) || (++y_t >= KB_REPEAT_WAIT && y_t % KB_REPEAT_STEP == 0)) del = 1;
+        } else y_t = 0;
+
+        if (flash_t > 0) flash_t--;
+
+        /* 文字は指を離した時に入力する(ずれたら離す前に指を動かして直せる)。
+           削除と左右は触れた瞬間に効き、押し続けると繰り返す */
+        if (!(kh & KEY_TOUCH)) {
+            if (touching && press >= 0) {
+                if (!kbd_repeats(press)) act = press;
+                flash = press;
+                flash_t = 8;
+            }
+            touching = 0;
+            blocked = 0;
+            press = -1;
+        } else if (!blocked) {
+            touchPosition tp;
+            hidTouchRead(&tp);
+            int h = kbd_hit(tp.px, tp.py);
+            int fire = 0;
+            if (!touching) {
+                touching = 1;
+                press = h;
+                del_t = 0;
+                fire = kbd_repeats(press);
+            } else if (!kbd_repeats(press)) {
+                press = kbd_repeats(h) ? -1 : h;
+            } else if (h == press) {
+                if (++del_t >= KB_REPEAT_WAIT && del_t % KB_REPEAT_STEP == 0) fire = 1;
+            }
+            if (fire && press == KB_DEL) del = 1;
+            if (fire && press == KB_LEFT) move = -1;
+            if (fire && press == KB_RIGHT) move = 1;
+        }
+
+        if (move) {
+            size_t l = strlen(buf), t = strlen(tail);
+            if (move < 0 && l) { /* 左の1文字を tail の先頭へ */
+                size_t i = l - 1;
+                while (i && ((unsigned char)buf[i] & 0xC0) == 0x80) i--;
+                memmove(tail + (l - i), tail, t + 1);
+                memcpy(tail, buf + i, l - i);
+                buf[i] = 0;
+            } else if (move > 0 && t) {
+                size_t n = 1;
+                while (((unsigned char)tail[n] & 0xC0) == 0x80) n++;
+                memcpy(buf + l, tail, n);
+                buf[l + n] = 0;
+                memmove(tail, tail + n, t - n + 1);
+            }
+            fixed_len = strlen(buf);
+            conv_mode = 0;
+            snprintf(last_buf, sizeof last_buf, "%s", buf);
+            n_cands = build_local_candidates(buf, cands);
+            cap = sizeof buf - strlen(tail);
+        }
+
+        if (del) {
             kbd_backspace(buf);
             n_cands = build_local_candidates(buf, cands);
         }
-        if (kd & KEY_X) {
-            input_mode = (input_mode + 1) % 3;
-        }
-        if (kd & KEY_R) do_convert = 1;
 
-        if ((kd & KEY_TOUCH) || ((kh & KEY_TOUCH) && !prev_touch)) {
-            touchPosition tp;
-            hidTouchRead(&tp);
-            int px = tp.px, py = tp.py;
+        int page = num ? num + 1 : (shift ? 1 : 0);
+        char typed = 0;
+        if (act >= 0 && act < KB_NKEYS) typed = kbd_char(act, page);
+        else if (act == KB_SLASH) typed = '/';
+        else if (act == KB_DOT) typed = '.';
 
-            /* 1段目: 予測変換候補バー (y: 42..64) */
-            if (py >= 42 && py <= 64 && n_cands > 0) {
-                int idx = (px - 4) / 104;
-                if (idx >= 0 && idx < n_cands) {
-                    if (conv_mode) {
-                        buf[conv_start] = 0;
-                        kbd_append_str(buf, sizeof buf, cands[idx]);
-                        fixed_len = strlen(buf);
-                    } else {
-                        snprintf(buf, sizeof buf, "%s", cands[idx]);
-                        fixed_len = strlen(buf);
-                    }
-                    n_cands = build_local_candidates(buf, cands);
+        if (typed) {
+            char ch[2] = { typed, 0 };
+            kbd_append_str(buf, cap, ch);
+            if (input_mode == 1) kbd_apply_romaji(buf, cap);
+            if (!num && shift == 1 && act < KB_NKEYS) shift = 0;
+            n_cands = build_local_candidates(buf, cands);
+        } else if (act == KB_SHIFT) {
+            if (num) num = 3 - num; /* 数字 ⇔ 記号 */
+            else shift = (shift + 1) % 3;
+        } else if (act == KB_NUM) {
+            num = num ? 0 : 1;
+        } else if (act == KB_LEFT) {
+            /* 長押し側で処理済み */
+        } else if (act >= KB_CAND0 && act < KB_HTTPS) {
+            int idx = act - KB_CAND0;
+            if (idx < n_cands) {
+                if (conv_mode) {
+                    buf[conv_start] = 0;
+                    kbd_append_str(buf, cap, cands[idx]);
+                } else {
+                    tail[0] = 0; /* 予測候補は入力全体を置き換える */
+                    snprintf(buf, sizeof buf, "%s", cands[idx]);
                 }
+                fixed_len = strlen(buf);
+                n_cands = build_local_candidates(buf, cands);
             }
-            /* 2段目: URL補助 & 漢字変換・削除キー (y: 66..88) */
-            else if (py >= 66 && py <= 88) {
-                if (px >= 4 && px < 64) {
-                    kbd_append_str(buf, sizeof buf, "https://");
-                    n_cands = build_local_candidates(buf, cands);
-                } else if (px >= 66 && px < 108) {
-                    kbd_append_str(buf, sizeof buf, ".com");
-                    n_cands = build_local_candidates(buf, cands);
-                } else if (px >= 110 && px < 146) {
-                    kbd_append_str(buf, sizeof buf, ".jp");
-                    n_cands = build_local_candidates(buf, cands);
-                } else if (px >= 148 && px < 216) {
-                    do_convert = 1;
-                } else if (px >= 218 && px < 268) {
-                    kbd_backspace(buf);
-                    n_cands = build_local_candidates(buf, cands);
-                } else if (px >= 270 && px <= 316) {
-                    buf[0] = 0;
-                    n_cands = build_local_candidates(buf, cands);
-                }
-            }
-            /* 3〜6段目: 10列キーボード (y: 91..203, 各段高さ28px) */
-            else if (py >= 91 && py < 203 && px >= 5 && px < 315) {
-                int row = (py - 91) / 28;
-                int col = (px - 5) / 31;
-                if (row >= 0 && row < 4 && col >= 0 && col < 10) {
-                    const char *rstr = (input_mode == 1) ? kbd_rows_upper[row] : kbd_rows_lower[row];
-                    char ch[2] = { rstr[col], 0 };
-                    kbd_append_str(buf, sizeof buf, ch);
-                    if (input_mode == 2) kbd_apply_romaji(buf, sizeof buf);
-                    n_cands = build_local_candidates(buf, cands);
-                }
-            }
-            /* 7段目: 最下段コントロールバー (y: 206..236) */
-            else if (py >= 206 && py <= 236) {
-                if (px >= 4 && px < 80) {
-                    input_mode = (input_mode + 1) % 3;
-                } else if (px >= 84 && px < 156) {
-                    kbd_append_str(buf, sizeof buf, " ");
-                } else if (px >= 160 && px < 236) {
-                    result = 0;
-                    break;
-                } else if (px >= 240 && px <= 316) {
-                    result = 1;
-                    break;
-                }
-            }
+        } else if (act == KB_HTTPS || act == KB_COM || act == KB_JP || act == KB_SPACE) {
+            kbd_append_str(buf, cap, act == KB_HTTPS ? "https://" : act == KB_COM ? ".com" : act == KB_JP ? ".jp" : " ");
+            n_cands = build_local_candidates(buf, cands);
+        } else if (act == KB_CONV) {
+            do_convert = 1;
+        } else if (act == KB_MODE) {
+            input_mode = !input_mode;
+        } else if (act == KB_OK || act == KB_CANCEL) {
+            result = (act == KB_OK);
+            done = 1;
         }
-        prev_touch = (kh & KEY_TOUCH) ? 1 : 0;
 
         /* 入力が変わったら候補欄は通常の予測に戻る */
         if (strcmp(buf, last_buf) != 0) {
@@ -1883,9 +2041,9 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
         if (do_convert) {
             do_convert = 0;
             size_t l = strlen(buf);
-            if (input_mode == 2 && l && buf[l - 1] == 'n') { /* 末尾の n は「ん」 */
+            if (input_mode == 1 && l && buf[l - 1] == 'n') { /* 末尾の n は「ん」 */
                 buf[l - 1] = 0;
-                kbd_append_str(buf, sizeof buf, "ん");
+                kbd_append_str(buf, cap, "ん");
                 snprintf(last_buf, sizeof last_buf, "%s", buf);
             }
             size_t st = kana_tail_start(buf, fixed_len);
@@ -1900,84 +2058,84 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
         }
 
         /* 描画フレーム */
+        char disp[520];
+        snprintf(disp, sizeof disp, "%s|%s", buf, tail);
+        int cur = (int)strlen(buf);
+
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 
         C2D_TargetClear(topT, COL_BG);
         C2D_SceneBegin(topT);
         draw_page(0);
-
-        C2D_TargetClear(botT, C2D_Color32(236, 240, 248, 255));
-        C2D_SceneBegin(botT);
         C2D_TextBufClear(kbdBuf);
+        page = num ? num + 1 : (shift ? 1 : 0);
 
-        /* ガイドバー (y: 0..15) */
-        C2D_DrawRectSolid(0.0f, 0.0f, 0.0f, 320.0f, 15.0f, COL_TB);
+        /* 上画面: ページを暗くして、入力中の文字列を全部カードに出す */
         {
-            C2D_Text ht;
-            const char *hstr = (hint && *hint) ? hint : "入力 (A:確定 / B:中止 / R:漢字変換)";
-            if (parse_line(&ht, kbdBuf, hstr)) {
-                C2D_TextOptimize(&ht);
-                C2D_DrawText(&ht, C2D_WithColor, 6.0f, 1.0f, 0.0f, 0.36f, 0.36f, COL_TBTX);
-            }
+            int lines = kbd_wrapped(disp, 0, 0, 356.0f, 0.62f, 20.0f, 9, 0, cur);
+            float ch = 36.0f + lines * 20.0f;
+            C2D_DrawRectSolid(0.0f, 0.0f, 0.0f, 400.0f, 240.0f, COL_KBDIM);
+            kbd_round(10.0f, 10.0f, 380.0f, ch, 8, COL_KBKEY);
+            kbd_label(10.0f, 12.0f, 380.0f, 20.0f, (hint && *hint) ? hint : "URL・検索ワード", COL_KBACC, 0.45f);
+            kbd_wrapped(disp, 22.0f, 34.0f, 356.0f, 0.62f, 20.0f, 9, 1, cur);
         }
 
-        /* テキスト入力欄 (y: 17..39) */
-        C2D_DrawRectSolid(4.0f, 17.0f, 0.0f, 312.0f, 22.0f, COL_BORD);
-        C2D_DrawRectSolid(5.0f, 18.0f, 0.0f, 310.0f, 20.0f, COL_FIELD);
-        {
-            char disp[80];
-            size_t blen = strlen(buf);
-            const char *tail = buf;
-            if (blen > 54) tail = buf + (blen - 54);
-            while (((unsigned char)*tail & 0xC0) == 0x80) tail++;
-            snprintf(disp, sizeof disp, "%s_", tail);
-            C2D_Text it;
-            if (parse_line(&it, kbdBuf, disp)) {
-                C2D_TextOptimize(&it);
-                C2D_DrawText(&it, C2D_WithColor, 8.0f, 21.0f, 0.0f, 0.44f, 0.44f, COL_TEXT);
-            }
-        }
+        C2D_TargetClear(botT, COL_KBBG);
+        C2D_SceneBegin(botT);
 
-        /* 予測変換候補バー (y: 42..64) */
+        /* 下画面の入力欄 */
+        kbd_round(3.0f, 3.0f, 314.0f, 27.0f, 6, COL_KBKEY);
+        kbd_line(disp, cur, 10.0f, 7.0f, 298.0f, 0.6f);
+
+        int lit = touching ? press : (flash_t > 0 ? flash : -1);
+
         for (int c = 0; c < 3; c++) {
-            float cx = 4.0f + c * 104.0f;
-            if (c < n_cands) {
-                char short_c[48];
-                shorten(short_c, sizeof short_c, cands[c], conv_mode ? 8 : 11);
-                draw_kbd_rect_btn(cx, 42.0f, 102.0f, 22.0f, short_c, C2D_Color32(255, 250, 220, 255), COL_LINK, 0.38f);
-            } else {
-                C2D_DrawRectSolid(cx, 42.0f, 0.0f, 102.0f, 22.0f, C2D_Color32(224, 228, 236, 255));
-            }
+            char short_c[48] = "";
+            /* カーソルが途中にある時は、全体を置き換える予測候補を出さない */
+            if (c < n_cands && (conv_mode || !tail[0])) shorten(short_c, sizeof short_c, cands[c], conv_mode ? 8 : 11);
+            if (short_c[0]) kbd_button(KB_CAND0 + c, short_c, COL_KBKEY, COL_KBACC, 0.48f, lit == KB_CAND0 + c);
         }
 
-        /* 補助スニペット & 変換・削除キー (y: 66..88) */
-        draw_kbd_rect_btn(4.0f,   66.0f, 60.0f, 22.0f, "https://", COL_BTNBG, COL_TEXT, 0.36f);
-        draw_kbd_rect_btn(66.0f,  66.0f, 42.0f, 22.0f, ".com",     COL_BTNBG, COL_TEXT, 0.36f);
-        draw_kbd_rect_btn(110.0f, 66.0f, 36.0f, 22.0f, ".jp",      COL_BTNBG, COL_TEXT, 0.36f);
-        draw_kbd_rect_btn(148.0f, 66.0f, 68.0f, 22.0f, "漢字変換", COL_TB,    COL_TBTX, 0.36f);
-        draw_kbd_rect_btn(218.0f, 66.0f, 50.0f, 22.0f, "1字消",    COL_TB,    COL_TBTX, 0.36f);
-        draw_kbd_rect_btn(270.0f, 66.0f, 46.0f, 22.0f, "全消",     COL_DANGER,COL_TBTX, 0.36f);
+        static const struct { int id; const char *label; } tools[] = {
+            { KB_CANCEL, "中止" }, { KB_LEFT, "←" }, { KB_RIGHT, "→" },
+            { KB_HTTPS, "https://" }, { KB_COM, ".com" }, { KB_JP, ".jp" },
+        };
+        for (int i = 0; i < 6; i++)
+            kbd_button(tools[i].id, tools[i].label, COL_KBSUB, COL_KBINK, 0.5f, lit == tools[i].id);
 
-        /* 10列x4段 キー本体 (y: 91..203) */
-        for (int r = 0; r < 4; r++) {
-            const char *rstr = (input_mode == 1) ? kbd_rows_upper[r] : kbd_rows_lower[r];
-            for (int c = 0; c < 10; c++) {
-                char klabel[2] = { rstr[c], 0 };
-                float kx = 5.0f + c * 31.0f;
-                float ky = 91.0f + r * 28.0f;
-                draw_kbd_rect_btn(kx, ky, 30.0f, 26.0f, klabel, COL_FIELD, COL_TEXT, 0.48f);
-            }
+        for (int i = 0; i < KB_NKEYS; i++) {
+            char klabel[2] = { kbd_char(i, page), 0 };
+            kbd_button(i, klabel, COL_KBKEY, COL_KBINK, 0.85f, lit == i);
         }
+        kbd_button(KB_SHIFT, num == 1 ? "#+=" : num == 2 ? "123" : shift == 2 ? "固定" : "↑",
+                   (!num && shift) ? COL_KBKEY : COL_KBSUB, (!num && shift) ? COL_KBACC : COL_KBINK,
+                   num || shift == 2 ? 0.5f : 0.8f, lit == KB_SHIFT);
+        kbd_button(KB_DEL,   "削除", COL_KBSUB, COL_KBINK, 0.52f, lit == KB_DEL);
+        kbd_button(KB_NUM,   num ? "ABC" : "123", COL_KBSUB, COL_KBINK, 0.55f, lit == KB_NUM);
+        kbd_button(KB_MODE,  input_mode ? "かな" : "英数", COL_KBSUB, COL_KBINK, 0.52f, lit == KB_MODE);
+        kbd_button(KB_SLASH, "/",    COL_KBKEY, COL_KBINK, 0.75f, lit == KB_SLASH);
+        kbd_button(KB_SPACE, "空白", COL_KBKEY, COL_KBINK, 0.5f,  lit == KB_SPACE);
+        kbd_button(KB_DOT,   ".",    COL_KBKEY, COL_KBINK, 0.85f, lit == KB_DOT);
+        kbd_button(KB_CONV,  "変換", COL_KBSUB, COL_KBINK, 0.52f, lit == KB_CONV);
+        kbd_button(KB_OK,    "確定", COL_KBACC, COL_KBKEY, 0.55f, lit == KB_OK);
 
-        /* 最下段コントロールバー (y: 206..236) */
-        const char *mode_lbl = (input_mode == 0) ? "モード:英小" : (input_mode == 1) ? "モード:記号" : "モード:かな";
-        draw_kbd_rect_btn(4.0f,   206.0f, 76.0f, 30.0f, mode_lbl, COL_TB,    COL_TBTX, 0.38f);
-        draw_kbd_rect_btn(84.0f,  206.0f, 72.0f, 30.0f, "空白",   COL_BTNBG, COL_TEXT, 0.42f);
-        draw_kbd_rect_btn(160.0f, 206.0f, 76.0f, 30.0f, "中止(B)", COL_BORD,  COL_TBTX, 0.42f);
-        draw_kbd_rect_btn(240.0f, 206.0f, 76.0f, 30.0f, "確定(A)", COL_OK,    COL_TBTX, 0.42f);
+        /* 指で隠れる文字キーは、上に大きく出して見せる */
+        if (touching && press >= 0 && press < KB_NKEYS) {
+            char klabel[2] = { kbd_char(press, page), 0 };
+            float x, y, w, h;
+            kbd_rect(press, &x, &y, &w, &h);
+            float bx = x - 10;
+            if (bx < 0) bx = 0;
+            if (bx > 268) bx = 268;
+            kbd_round(bx, y - 48, 52.0f, 48.0f, 8, COL_KBACC);
+            kbd_label(bx, y - 48, 52.0f, 48.0f, klabel, COL_KBKEY, 1.2f);
+        }
 
         C3D_FrameEnd(0);
     }
+
+    /* カーソルより右の文字列を戻す */
+    kbd_append_str(buf, sizeof buf, tail);
 
     hidScanInput();
     ui_dirty = 1;
