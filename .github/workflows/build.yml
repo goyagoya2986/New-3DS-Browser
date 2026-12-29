@@ -86,18 +86,15 @@ jobs:
           echo "NEED_CIA_TOOLS=$need" >> "$GITHUB_ENV"
           echo "makerom and bannertool needed: $need"
 
-      - name: Install makerom
+            - name: Install makerom
         if: env.NEED_CIA_TOOLS == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
           need_source=1
-          url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-            https://github.com \
-
-            | grep -o '"browser_download_url": *"[^"]*"' | cut -d'"' -f4 \
-            | grep -i 'makerom' | grep -i 'ubuntu' | grep -i 'x86_64' | head -n 1 || true)
+          API_MAKEROM="https://github.com""/repos/3DSGuy/Project_CTR/releases"
+          url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$API_MAKEROM" | grep -o '"browser_download_url": *"[^"]*"' | cut -d'"' -f4 | grep -i 'makerom' | grep -i 'ubuntu' | grep -i 'x86_64' | head -n 1 || true)
           if [ -n "$url" ]; then
             echo "Downloading $url"
             curl -fsSL -o makerom.zip "$url"
@@ -110,7 +107,8 @@ jobs:
             fi
           fi
           if [ "$need_source" = "1" ]; then
-            git clone --depth 1 https://github.com
+            SRC_MAKEROM="https://github.com""/3DSGuy/Project_CTR.git"
+            git clone --depth 1 "$SRC_MAKEROM"
             make -C Project_CTR/makerom deps
             make -C Project_CTR/makerom -j"$(nproc)"
             install -m 755 "$(find Project_CTR/makerom -type f -name makerom -perm -u+x | head -n 1)" /usr/local/bin/makerom
@@ -126,17 +124,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-            https://github.com \
-
-            | grep -o '"browser_download_url": *"[^"]*"' | cut -d'"' -f4 | head -n 1 || true)
+          API_BANNER="https://github.com""/repos/Steveice10/bannertool/releases/latest"
+          url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$API_BANNER" | grep -o '"browser_download_url": *"[^"]*"' | cut -d'"' -f4 | head -n 1 || true)
           if [ -n "$url" ]; then
             echo "Downloading $url"
             curl -fsSL -o bannertool.zip "$url"
             unzip -o bannertool.zip -d bannertool-bin
             install -m 755 "$(find bannertool-bin -type f -path '*linux*' -name bannertool | head -n 1)" /usr/local/bin/bannertool
           else
-            git clone --depth 1 --recursive https://github.com
+            SRC_BANNER="https://github.com""/carstene1ns/3ds-bannertool.git"
+            git clone --depth 1 --recursive "$SRC_BANNER"
             cmake -S 3ds-bannertool -B bannertool-build
             cmake --build bannertool-build -j"$(nproc)"
             install -m 755 "$(find bannertool-build -type f -name bannertool | head -n 1)" /usr/local/bin/bannertool
@@ -146,14 +143,13 @@ jobs:
         working-directory: ${{ env.SRC_DIR }}
         run: |
           if [ -f "COMMON.glb" ] && [ -f "banner_audio.wav" ]; then
-           REPO_URL="https://github.com""hax0kartik/pycgfx.git"
+            REPO_URL="https://github.com""/hax0kartik/pycgfx.git"
             git clone --depth 1 "$REPO_URL"
             pip3 install --break-system-packages gltflib pillow numpy
             python3 pycgfx/main.py COMMON.glb
             bannertool makebanner -ci COMMON.cgfx -a banner_audio.wav -o banner.bnr
             rm -rf pycgfx
           fi
-
 
       - name: Build
         working-directory: ${{ env.SRC_DIR }}
