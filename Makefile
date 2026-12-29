@@ -46,7 +46,7 @@ cia: $(TARGET).elf
 	python3 -c 'from PIL import Image; icon = Image.open("$(APP_ICON)").convert("RGBA"); icon.resize((48, 48), Image.Resampling.LANCZOS).save("icon_48.png"); img = Image.new("RGBA", (256, 128), (30, 35, 45, 255)); big = Image.open("$(APP_BANNER)").convert("RGBA").resize((120, 120), Image.Resampling.LANCZOS); img.paste(big, (68, 4), big); img.save("banner.png")'
 	bannertool makebanner -i banner.png -a $(APP_SOUND) -o banner.bnr
 	bannertool makesmdh -s "$(APP_TITLE)" -l "$(APP_TITLE)" -p "$(APP_AUTHOR)" -i icon_48.png -o icon.icn
-	makerom -f cia -o $(TARGET).cia -elf $(TARGET).elf -rsf app.rsf -banner banner.bnr -icon icon.icn
+	makerom -f cia -o $(TARGET).cia -elf $(TARGET).elf -rsf app.rsf -banner banner.bnr -icon icon.icn -major 1 -minor 0 -micro 1
 	rm -f icon_48.png banner.png banner.bnr icon.icn
 
 clean:
