@@ -104,6 +104,7 @@ jobs:
       - name: Install the libraries
         run: |
           dkp-pacman -Syu --noconfirm --needed ${DKP_PACKAGES} || echo "⚠️ dkp-pacmanの同期に失敗しましたが、コンテナ内の既存ライブラリで続行します。"
+
       - name: Decide whether makerom and bannertool are needed
         run: |
           need=no
@@ -181,24 +182,48 @@ jobs:
         if: env.NEED_CIA_TOOLS == 'yes'
         run: |
           set -e
-          GLB_FILE=""
-          WAV_FILE=""
-          if [ -f "$SRC_DIR/COMMON.glb" ]; then GLB_FILE="$SRC_DIR/COMMON.glb"; elif [ -f "repo/COMMON.glb" ]; then GLB_FILE="repo/COMMON.glb"; fi
-          if [ -f "$SRC_DIR/banner_audio.wav" ]; then WAV_FILE="$SRC_DIR/banner_audio.wav"; elif [ -f "repo/banner_audio.wav" ]; then WAV_FILE="repo/banner_audio.wav"; fi
 
-          if [ -z "$GLB_FILE" ] || [ -z "$WAV_FILE" ]; then
-            echo "COMMON.glb or banner_audio.wav not found, skipping 3D banner generation."
-            exit 0
+          # 古い壊れたバナーが残っていたら必ず削除
+          rm -f "$SRC_DIR/banner.bnr" "$SRC_DIR/COMMON.cgfx" "repo/banner.bnr"
+
+          # repo/ と $SRC_DIR/ の両方からファイルを探し、見つかれば $SRC_DIR/ に統一
+          if [ -f "repo/COMMON.glb" ] && [ "$SRC_DIR" != "repo" ]; then
+            cp -f "repo/COMMON.glb" "$SRC_DIR/COMMON.glb"
+          fi
+          if [ -f "repo/banner_audio.wav" ] && [ "$SRC_DIR" != "repo" ]; then
+            cp -f "repo/banner_audio.wav" "$SRC_DIR/banner_audio.wav"
+          fi
+
+          # 見つからない場合は素通りせずエラーで止める
+          if [ ! -f "$SRC_DIR/COMMON.glb" ]; then
+            echo "❌ Error: COMMON.glb が見つかりません ($SRC_DIR/COMMON.glb および repo/COMMON.glb)"
+            exit 1
+          fi
+          if [ ! -f "$SRC_DIR/banner_audio.wav" ]; then
+            echo "❌ Error: banner_audio.wav が見つかりません ($SRC_DIR/banner_audio.wav および repo/banner_audio.wav)"
+            exit 1
           fi
 
           echo "Installing pycgfx..."
           python3 -m pip install --break-system-packages pycgfx || python3 -m pip install pycgfx
 
-          echo "Converting $GLB_FILE -> $SRC_DIR/COMMON.cgfx"
-          pycgfx "$GLB_FILE" "$SRC_DIR/COMMON.cgfx"
+          echo "Converting $SRC_DIR/COMMON.glb -> $SRC_DIR/COMMON.cgfx"
+          pycgfx "$SRC_DIR/COMMON.glb" "$SRC_DIR/COMMON.cgfx"
 
           echo "Generating $SRC_DIR/banner.bnr"
-          bannertool makebanner -ci "$SRC_DIR/COMMON.cgfx" -a "$WAV_FILE" -o "$SRC_DIR/banner.bnr"
+          bannertool makebanner -ci "$SRC_DIR/COMMON.cgfx" -a "$SRC_DIR/banner_audio.wav" -o "$SRC_DIR/banner.bnr"
+
+          # 生成確認とサイズチェック（3DSの上限は700KB）
+          ls -lh "$SRC_DIR/COMMON.cgfx" "$SRC_DIR/banner.bnr"
+          BNR_SIZE=$(stat -c%s "$SRC_DIR/banner.bnr")
+          echo "banner.bnr size: ${BNR_SIZE} bytes"
+          if [ "$BNR_SIZE" -eq 0 ]; then
+            echo "❌ Error: banner.bnr のサイズが 0 バイトです"
+            exit 1
+          fi
+          if [ "$BNR_SIZE" -ge 716800 ]; then
+            echo "⚠️ Warning: banner.bnr が 700KB を超えています（3DS実機でスキップされる可能性大）"
+          fi
 
       - name: Build
         working-directory: ${{ env.SRC_DIR }}
