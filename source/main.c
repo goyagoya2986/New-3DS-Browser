@@ -1200,6 +1200,38 @@ static void video_text(C2D_TextBuf tb, const char *s, float x, float y) {
     C2D_DrawText(&t, C2D_WithColor, x, y, 0.0f, 0.45f, 0.45f, C2D_Color32(255, 255, 255, 255));
 }
 
+/* ---------- 動画の続き再生: URL ごとに位置を覚える(新しい順に50件) ---------- */
+#define RESUME_FILE DATA_DIR "/resume.txt"
+#define RESUME_MAX 50
+
+/* set_ms < 0: 読むだけ。0: 消す。正: 保存。戻り値は保存されていた位置 */
+static u32 resume_access(const char *url, long set_ms) {
+    static char lines[RESUME_MAX][URL_MAX + 16];
+    int n = 0;
+    u32 found = 0;
+    size_t ul = strlen(url);
+    FILE *fp = fopen(RESUME_FILE, "r");
+    if (fp) {
+        while (n < RESUME_MAX && fgets(lines[n], sizeof lines[0], fp)) {
+            char *tab = strchr(lines[n], '\t');
+            if (!tab) continue;
+            if ((size_t)(tab - lines[n]) == ul && !memcmp(lines[n], url, ul))
+                found = (u32)strtoul(tab + 1, NULL, 10);
+            else
+                n++;
+        }
+        fclose(fp);
+    }
+    if (set_ms < 0) return found;
+    ensure_data_dir();
+    fp = fopen(RESUME_FILE, "w");
+    if (!fp) return found;
+    if (set_ms > 0) fprintf(fp, "%s\t%ld\n", url, set_ms);
+    for (int i = 0; i < n && i < RESUME_MAX - 1; i++) fputs(lines[i], fp);
+    fclose(fp);
+    return found;
+}
+
 static void play_video(const char *url) {
     if (!is_new3ds) { snprintf(status, sizeof status, "動画はNew 3DS/New 2DS専用です"); return; }
     if (linearSpaceFree() < (13u << 20)) {
@@ -1221,6 +1253,8 @@ static void play_video(const char *url) {
     memset(&vt, 0, sizeof vt);
     vdbg_in = vdbg_out = vdbg_res = 0;
     bool tex_failed = false;
+    u32 resume = resume_access(url, -1); /* 0 でなければ開いたあとに移動する */
+    bool resumed = false;
 
     while (aptMainLoop()) {
         hidScanInput();
@@ -1230,6 +1264,11 @@ static void play_video(const char *url) {
         if ((kd & KEY_DUP) && audio_gain < 8) audio_gain++;
         if ((kd & KEY_DDOWN) && audio_gain > 1) audio_gain--;
         u32 pos = player_position_ms(pl), dur = player_duration_ms(pl);
+        if (resume && dur) {
+            if (resume < dur) { player_seek_ms(pl, resume); resumed = true; }
+            resume = 0;
+        }
+        if ((kd & KEY_Y) && dur) { player_seek_ms(pl, 0); resumed = false; }
         if (kd & KEY_A) player_set_paused(pl, !player_paused(pl));
         if (dur) {
             if (kd & KEY_DLEFT) player_seek_ms(pl, pos > 10000 ? pos - 10000 : 0);
@@ -1294,7 +1333,8 @@ static void play_video(const char *url) {
         if (dur) C2D_DrawRectSolid(20.0f, 114.0f, 0.0f, 280.0f * (pos > dur ? dur : pos) / dur, 12.0f,
                                    C2D_Color32(80, 170, 255, 255));
         video_text(tb, "A: 再生/停止  十字左右: 10秒  B: 戻る", 20.0f, 160.0f);
-        snprintf(dbg, sizeof dbg, "十字上下: 音量 x%lu", (unsigned long)audio_gain);
+        snprintf(dbg, sizeof dbg, "十字上下: 音量 x%lu   Y: 最初から%s", (unsigned long)audio_gain,
+                 resumed ? " (続きから再生中)" : "");
         video_text(tb, dbg, 20.0f, 176.0f);
         for (size_t i = 0, row = 0, len = strlen(err); i < len && row < 3; row++) {
             size_t n = len - i > 45 ? 45 : len - i;
@@ -1310,6 +1350,10 @@ static void play_video(const char *url) {
 
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW); /* GPUがテクスチャを使い終わるのを待つ */
     C3D_FrameEnd(0);
+    /* 10秒以上見て、終わりまで10秒以上あれば覚える。開けなかった時は前の記録を残す */
+    u32 end_pos = player_position_ms(pl), end_dur = player_duration_ms(pl);
+    if (end_dur && !resume && player_state(pl) != PL_ERROR)
+        resume_access(url, (end_pos > 10000 && end_pos + 10000 < end_dur) ? (long)end_pos : 0);
     player_close(pl);
     vtex_free(&vt);
     C2D_TextBufDelete(tb);
@@ -2511,6 +2555,149 @@ static void remove_book(int i) {
     save_books();
 }
 
+/* ---------- 履歴画面(上下の画面をつなげた1本の一覧) ---------- */
+#define HV_ROW 34
+#define HV_TOP_Y 22   /* 上画面の見出しの下 */
+#define HV_TOP_H (240 - HV_TOP_Y)
+#define HV_BOT_H 204  /* 下画面の操作バーより上 */
+
+static void hv_text(C2D_TextBuf tb, const char *s, float x, float y, float sz, u32 c) {
+    C2D_Text t;
+    if (!parse_line(&t, tb, s)) return;
+    C2D_TextOptimize(&t);
+    C2D_DrawText(&t, C2D_WithColor, x, y, 0.0f, sz, sz, c);
+}
+
+/* 一覧のうち scroll から height 分を、画面の (ox, oy) に描く */
+static void hv_rows(C2D_TextBuf tb, int scroll, int height, float ox, float oy, int sel) {
+    int i = scroll > 0 ? scroll / HV_ROW : 0;
+    for (; i < n_saved_hist && i * HV_ROW < scroll + height; i++) {
+        float y = oy + i * HV_ROW - scroll;
+        C2D_DrawRectSolid(ox + 4, y + 1, 0.0f, 312, HV_ROW - 2,
+                          i == sel ? C2D_Color32(200, 220, 255, 255) : C2D_Color32(255, 255, 255, 255));
+        char title[64], url[64];
+        shorten(title, sizeof title, saved_hist[i].title, 30);
+        shorten(url, sizeof url, saved_hist[i].url, 44);
+        hv_text(tb, title, ox + 10, y + 3, 0.45f, COL_TEXT);
+        hv_text(tb, url, ox + 10, y + 19, 0.34f, COL_LINK);
+        hv_text(tb, "×", ox + 296, y + 8, 0.55f, COL_DANGER);
+    }
+}
+
+static void hv_delete(int i) {
+    memmove(&saved_hist[i], &saved_hist[i + 1], (size_t)(n_saved_hist - i - 1) * sizeof saved_hist[0]);
+    n_saved_hist--;
+    save_history_file();
+}
+
+/* 開くURLが選ばれたら 1 を返す */
+static int show_history(char *out, size_t outsz) {
+    C2D_TextBuf tb = C2D_TextBufNew(4096);
+    if (!tb) return 0;
+    int scroll = 0, sel = 0, confirm = 0, result = 0;
+    int touching = 0, moved = 0, sx = 0, sy = 0, ly = 0;
+
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 kd = hidKeysDown(), rep_ = hidKeysDownRepeat(), kh = hidKeysHeld(), ku = hidKeysUp();
+        int open = -1, del = -1;
+
+        if (confirm) {
+            if (kd & KEY_A) { clear_saved_history(); confirm = 0; scroll = sel = 0; }
+            else if (kd & KEY_B) confirm = 0;
+            touching = 0;
+        } else {
+            if (kd & KEY_B) break;
+            int old = sel;
+            if (rep_ & KEY_DUP) sel--;
+            if (rep_ & KEY_DDOWN) sel++;
+            if (rep_ & KEY_DLEFT) sel -= 6;
+            if (rep_ & KEY_DRIGHT) sel += 6;
+            if (sel >= n_saved_hist) sel = n_saved_hist - 1;
+            if (sel < 0) sel = 0;
+            if (sel != old) { /* 選んだ行が見えるようにする(下画面まで使う) */
+                if (sel * HV_ROW < scroll) scroll = sel * HV_ROW;
+                if ((sel + 1) * HV_ROW > scroll + HV_TOP_H + HV_BOT_H)
+                    scroll = (sel + 1) * HV_ROW - HV_TOP_H - HV_BOT_H;
+            }
+            circlePosition cp;
+            hidCircleRead(&cp);
+            if (cp.dy > 25 || cp.dy < -25) scroll -= cp.dy / 12;
+            if (n_saved_hist && (kd & KEY_A)) open = sel;
+            if (n_saved_hist && (kd & KEY_X)) del = sel;
+
+            touchPosition tp;
+            if (kd & KEY_TOUCH) {
+                hidTouchRead(&tp);
+                touching = 1; moved = 0; sx = tp.px; sy = ly = tp.py;
+            } else if (touching && (kh & KEY_TOUCH)) {
+                hidTouchRead(&tp);
+                if (abs(tp.py - sy) > 6 || abs(tp.px - sx) > 6) moved = 1;
+                if (moved && sy < HV_BOT_H) scroll -= tp.py - ly; /* 指で引っぱってスクロール */
+                ly = tp.py;
+            } else if (touching && (ku & KEY_TOUCH)) {
+                touching = 0;
+                if (!moved) {
+                    if (sy >= HV_BOT_H) {
+                        if (sx < 160) { if (n_saved_hist) confirm = 1; }
+                        else break;
+                    } else {
+                        int y = scroll + HV_TOP_H + sy;
+                        int i = y >= 0 ? y / HV_ROW : -1;
+                        if (i >= 0 && i < n_saved_hist) {
+                            sel = i;
+                            if (sx >= 284) del = i; else open = i;
+                        }
+                    }
+                }
+            }
+        }
+        if (open >= 0) { snprintf(out, outsz, "%s", saved_hist[open].url); result = 1; break; }
+        if (del >= 0) {
+            hv_delete(del);
+            if (sel >= n_saved_hist) sel = n_saved_hist ? n_saved_hist - 1 : 0;
+        }
+        /* 少ない件数でも下画面まで引き下ろして触れるようにする */
+        int max = n_saved_hist * HV_ROW - HV_TOP_H - HV_BOT_H;
+        if (max < 0) max = 0;
+        if (scroll > max) scroll = max;
+        if (scroll < -HV_TOP_H) scroll = -HV_TOP_H;
+
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        C2D_TextBufClear(tb);
+        u32 bg = C2D_Color32(236, 239, 246, 255);
+        C2D_TargetClear(topT, bg);
+        C2D_SceneBegin(topT);
+        hv_rows(tb, scroll, HV_TOP_H, 40.0f, HV_TOP_Y, sel);
+        C2D_DrawRectSolid(0, 0, 0.0f, 400, HV_TOP_Y, COL_TB);
+        char head[96];
+        snprintf(head, sizeof head, "履歴 %d件   A:開く  X:削除  B:戻る", n_saved_hist);
+        hv_text(tb, head, 10, 3, 0.45f, COL_TBTX);
+
+        C2D_TargetClear(botT, bg);
+        C2D_SceneBegin(botT);
+        hv_rows(tb, scroll + HV_TOP_H, HV_BOT_H, 0.0f, 0.0f, sel);
+        if (!n_saved_hist) hv_text(tb, "履歴はありません", 100, 90, 0.5f, COL_TEXT);
+        C2D_DrawRectSolid(0, HV_BOT_H, 0.0f, 320, 240 - HV_BOT_H, COL_TB);
+        C2D_DrawRectSolid(8, HV_BOT_H + 5, 0.0f, 144, 26, COL_DANGER);
+        C2D_DrawRectSolid(168, HV_BOT_H + 5, 0.0f, 144, 26, COL_BORD);
+        hv_text(tb, "すべて削除", 46, HV_BOT_H + 10, 0.48f, COL_TBTX);
+        hv_text(tb, "戻る", 224, HV_BOT_H + 10, 0.48f, COL_TBTX);
+        if (confirm) {
+            C2D_DrawRectSolid(20, 50, 0.0f, 280, 110, C2D_Color32(255, 255, 255, 255));
+            hv_text(tb, "履歴をすべて削除しますか？", 40, 64, 0.55f, COL_TEXT);
+            hv_text(tb, "元に戻せません", 40, 92, 0.45f, COL_DANGER);
+            hv_text(tb, "A: 削除    B: 撤回", 40, 128, 0.55f, COL_TEXT);
+        }
+        C3D_FrameEnd(0);
+    }
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    C3D_FrameEnd(0);
+    C2D_TextBufDelete(tb);
+    ui_dirty = 1;
+    return result;
+}
+
 /* ハンバーガーメニューのオーバーレイ描画 */
 static void draw_menu_overlay(void) {
     if (menu_mode == MENU_NONE) return;
@@ -2525,7 +2712,6 @@ static void draw_menu_overlay(void) {
 
     const char *header = "メニュー";
     if (menu_mode == MENU_TABS) header = "タブ管理 (最大5つ)";
-    else if (menu_mode == MENU_HIST) header = "履歴 (SDカード保存)";
     else if (menu_mode == MENU_SETTINGS) header = "設定";
     else if (menu_mode == MENU_BOOK) header = book_delete ? "お気に入り(タップで削除)" : "お気に入り";
     draw_menu_text(header, 18.0f, 12.0f, 0.48f, COL_TBTX);
@@ -2578,30 +2764,6 @@ static void draw_menu_overlay(void) {
         draw_menu_btn(128.0f, 162.0f, 62.0f, 24.0f, "登録", COL_OK);
         draw_menu_btn(194.0f, 162.0f, 54.0f, 24.0f, book_delete ? "完了" : "削除", COL_DANGER);
         draw_menu_btn(252.0f, 162.0f, 50.0f, 24.0f, "戻る", COL_BORD);
-    } else if (menu_mode == MENU_HIST) {
-        if (n_saved_hist) {
-            char pos[64];
-            int last = hist_scroll + 4 < n_saved_hist ? hist_scroll + 4 : n_saved_hist;
-            snprintf(pos, sizeof pos, "%d-%d / %d  L/R:40件送り", hist_scroll + 1, last, n_saved_hist);
-            draw_menu_text(pos, 140.0f, 13.0f, 0.38f, COL_TBTX);
-        }
-        if (n_saved_hist == 0) {
-            draw_menu_text("保存された履歴はありません", 24.0f, 70.0f, 0.46f, COL_TEXT);
-        } else {
-            for (int r = 0; r < 4; r++) {
-                int idx = hist_scroll + r;
-                if (idx >= n_saved_hist) break;
-                float y = 38.0f + r * 30.0f;
-                C2D_DrawRectSolid(18.0f, y, 0.0f, 284.0f, 26.0f, C2D_Color32(236, 239, 246, 255));
-                char stitle[56];
-                shorten(stitle, sizeof stitle, saved_hist[idx].title, 34);
-                draw_menu_text(stitle, 22.0f, y + 6.0f, 0.42f, COL_LINK);
-            }
-        }
-        draw_menu_btn(18.0f, 162.0f, 64.0f, 24.0f, "前へ", COL_TB);
-        draw_menu_btn(88.0f, 162.0f, 64.0f, 24.0f, "次へ", COL_TB);
-        draw_menu_btn(162.0f, 162.0f, 84.0f, 24.0f, "履歴全削除", COL_DANGER);
-        draw_menu_btn(252.0f, 162.0f, 50.0f, 24.0f, "戻る", COL_BORD);
     } else if (menu_mode == MENU_SETTINGS) {
         char elbl[64];
         snprintf(elbl, sizeof elbl, "検索エンジン: %s (タップで切替)", engines[engine].name);
@@ -2642,7 +2804,12 @@ static int handle_menu_touch(int px, int py) {
         if (px >= 24 && px <= 296) {
             if (py >= 38 && py <= 68) { menu_mode = MENU_TABS; return 1; }
             if (py >= 72 && py <= 102) { book_scroll = book_delete = 0; menu_mode = MENU_BOOK; return 1; }
-            if (py >= 106 && py <= 136) { hist_scroll = 0; menu_mode = MENU_HIST; return 1; }
+            if (py >= 106 && py <= 136) {
+                menu_mode = MENU_NONE;
+                char u[URL_MAX];
+                if (show_history(u, sizeof u)) navigate(u, NULL);
+                return 1;
+            }
             if (py >= 140 && py <= 170) { menu_mode = MENU_SETTINGS; return 1; }
         }
     } else if (menu_mode == MENU_TABS) {
@@ -2683,25 +2850,6 @@ static int handle_menu_touch(int px, int py) {
             else if (px >= 128 && px <= 190) { add_book(); ui_dirty = 1; }
             else if (px >= 194 && px <= 248) { book_delete = !book_delete; }
             else if (px >= 252 && px <= 302) { menu_mode = MENU_MAIN; }
-        }
-    } else if (menu_mode == MENU_HIST) {
-        for (int r = 0; r < 4; r++) {
-            int idx = hist_scroll + r;
-            if (idx >= n_saved_hist) break;
-            float y = 38.0f + r * 30.0f;
-            if (px >= 18 && px <= 302 && py >= y && py <= y + 26.0f) {
-                char u[URL_MAX];
-                snprintf(u, sizeof u, "%s", saved_hist[idx].url);
-                menu_mode = MENU_NONE;
-                navigate(u, NULL);
-                return 1;
-            }
-        }
-        if (py >= 162 && py <= 186) {
-            if (px >= 18 && px <= 82) { if (hist_scroll >= 4) hist_scroll -= 4; return 1; }
-            if (px >= 88 && px <= 152) { if (hist_scroll + 4 < n_saved_hist) hist_scroll += 4; return 1; }
-            if (px >= 162 && px <= 246) { if (n_saved_hist) confirm_clear = 1; return 1; }
-            if (px >= 252 && px <= 302) { menu_mode = MENU_MAIN; return 1; }
         }
     } else if (menu_mode == MENU_SETTINGS) {
         if (px >= 20 && px <= 300) {
@@ -2916,10 +3064,6 @@ int main(void) {
                 confirm_clear = 0;
             }
             else if (kd & KEY_B) { confirm_clear = 0; ui_dirty = 1; }
-        } else if (menu_mode == MENU_HIST) {
-            /* L/R: 履歴を40件ずつ送る */
-            if (kd & KEY_L) { hist_scroll = hist_scroll >= 40 ? hist_scroll - 40 : 0; ui_dirty = 1; }
-            if ((kd & KEY_R) && hist_scroll + 40 < n_saved_hist) { hist_scroll += 40; ui_dirty = 1; }
         } else if (menu_mode == MENU_NONE) {
             circlePosition cp;
             hidCircleRead(&cp);
