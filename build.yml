@@ -156,67 +156,68 @@ jobs:
             install -m 755 "$(find bannertool-build -type f -name bannertool | head -n 1)" /usr/local/bin/bannertool
           fi
 
-      - name: Copy assets & Generate 3D banner (banner.bnr)
+      - name: Copy assets & convert the 3D banner
         if: env.NEED_CIA_TOOLS == 'yes'
         run: |
           set -e
+          res="$SRC_DIR/resources"
 
-          # 1. 古い壊れたバナーが残っていたら削除
-          rm -f "$SRC_DIR/banner.bnr" "$SRC_DIR/COMMON.cgfx" "repo/banner.bnr" "$SRC_DIR/banner_audio_3ds.wav"
+          for f in COMMON.glb banner_audio.wav; do
+            if [ ! -f "repo/$f" ]; then
+              echo "❌ Error: $f がリポジトリの一番上にありません"
+              ls -la repo/
+              exit 1
+            fi
+          done
 
-          # 2. repo/ から $SRC_DIR/ へ必要ファイルをコピー
-          if [ "$SRC_DIR" != "repo" ]; then
-            for f in COMMON.glb banner_audio.wav icon.png app.rsf; do
-              if [ -f "repo/$f" ]; then
-                echo "Copying repo/$f -> $SRC_DIR/$f"
-                cp -f "repo/$f" "$SRC_DIR/$f"
-              fi
-            done
+          # アイコン(無ければ元のまま)
+          if [ -f repo/icon.png ]; then
+            # 中身が JPEG などでも通るように、48x48 の本物の PNG に変換する
+            python3 -c "from PIL import Image; import sys; Image.open('repo/icon.png').convert('RGBA').resize((48, 48), Image.LANCZOS).save(sys.argv[1], 'PNG')" "$res/icon.png"
           fi
 
-          # 3. 必須ファイル存在チェック（見つからない場合は中身を表示して停止）
-          if [ ! -f "$SRC_DIR/COMMON.glb" ]; then
-            echo "❌ Error: COMMON.glb が見つかりません。"
-            echo "--- repo/ の中身 ---"
-            ls -la repo/ || true
-            echo "--- $SRC_DIR/ の中身 ---"
-            ls -la "$SRC_DIR/" || true
+          # 音声: TriCord の Makefile は resources/audio.wav を使う(cwav があると優先されるので消す)
+          rm -f "$res/audio.cwav"
+          ffmpeg -y -i repo/banner_audio.wav -t 2.9 -ac 1 -ar 22050 -c:a pcm_s16le "$res/audio.wav"
+
+          # 3Dモデル: pycgfx は pip に無いので、取得して main.py を実行する
+          python3 -m pip install --break-system-packages gltflib
+          git clone https://github.com/skyfloogle/pycgfx.git /tmp/pycgfx
+          git -C /tmp/pycgfx checkout 6c2e0cd53a5f4c3265b9aa9a1f30806f8291116e
+          rm -f "$res/banner.cgfx"
+          python3 - <<'PY'
+          # pycgfx は名前の重複や日本語名で落ちるので、該当する名前だけ付け直す
+          import json, struct
+          d = open('repo/COMMON.glb', 'rb').read()
+          n = struct.unpack_from('<I', d, 12)[0]
+          j = json.loads(d[20:20 + n])
+          rest = d[20 + n:]
+          for kind in ('nodes', 'meshes', 'materials', 'images', 'animations'):
+              used = set()
+              for i, item in enumerate(j.get(kind, [])):
+                  name = item.get('name') or ''
+                  if not name or not name.isascii() or name in used:
+                      item['name'] = f'{kind}_{i}'
+                      while item['name'] in used:
+                          item['name'] += '_'
+                      print(f'{kind}[{i}]: {name!r} -> {item["name"]!r}')
+                  used.add(item['name'])
+          t = json.dumps(j).encode()
+          t += b' ' * (-len(t) % 4)
+          head = struct.pack('<4sII', b'glTF', 2, 20 + len(t) + len(rest)) + struct.pack('<I4s', len(t), b'JSON')
+          open('/tmp/COMMON_fixed.glb', 'wb').write(head + t + rest)
+          PY
+          python3 /tmp/pycgfx/main.py /tmp/COMMON_fixed.glb "$res/banner.cgfx"
+
+          size=$(stat -c%s "$res/banner.cgfx")
+          echo "banner.cgfx: ${size} bytes"
+          if [ "$size" -gt 524288 ]; then
+            echo "❌ Error: banner.cgfx が 512KB を超えています。モデルやテクスチャを軽くしてください"
             exit 1
           fi
-          if [ ! -f "$SRC_DIR/banner_audio.wav" ]; then
-            echo "❌ Error: banner_audio.wav が見つかりません。"
-            echo "--- repo/ の中身 ---"
-            ls -la repo/ || true
-            exit 1
-          fi
 
-          # 4. 音声を3DS仕様に強制変換（16bit PCM / 22050Hz / モノラル / 最大2.9秒）
-          echo "Converting banner_audio.wav to 3DS-safe PCM WAV..."
-          ffmpeg -y -i "$SRC_DIR/banner_audio.wav" -t 2.9 -ac 1 -ar 22050 -sample_fmt s16 "$SRC_DIR/banner_audio_3ds.wav"
-
-          # 5. pycgfx のインストールと変換
-          echo "Installing pycgfx..."
-          python3 -m pip install --break-system-packages pycgfx || python3 -m pip install pycgfx
-
-          echo "Converting $SRC_DIR/COMMON.glb -> $SRC_DIR/COMMON.cgfx"
-          pycgfx "$SRC_DIR/COMMON.glb" "$SRC_DIR/COMMON.cgfx"
-
-          # 6. bannertool で正規の banner.bnr を生成
-          echo "Generating $SRC_DIR/banner.bnr"
-          bannertool makebanner -ci "$SRC_DIR/COMMON.cgfx" -a "$SRC_DIR/banner_audio_3ds.wav" -o "$SRC_DIR/banner.bnr"
-
-          # 7. 生成確認とサイズチェック
-          ls -lh "$SRC_DIR/COMMON.cgfx" "$SRC_DIR/banner_audio_3ds.wav" "$SRC_DIR/banner.bnr"
-          BNR_SIZE=$(stat -c%s "$SRC_DIR/banner.bnr")
-          echo "banner.bnr size: ${BNR_SIZE} bytes"
-          if [ "$BNR_SIZE" -eq 0 ]; then
-            echo "❌ Error: banner.bnr のサイズが 0 バイトです"
-            exit 1
-          fi
-          if [ "$BNR_SIZE" -ge 716800 ]; then
-            echo "❌ Error: banner.bnr が 700KB (716800 bytes) を超えています。モデルやテクスチャを軽くしてください。"
-            exit 1
-          fi
+          # banner.bnr は Makefile がこの2つから作る
+          rm -f "$SRC_DIR/banner.bnr"
 
       - name: Build
         working-directory: ${{ env.SRC_DIR }}
