@@ -1,0 +1,276 @@
+name: Build for 3DS (.cia and .3dsx)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Tag or branch of the upstream source (only when UPSTREAM_REPO is set)"
+        default: ""
+  push:
+    paths:
+      - "*.patch"
+      - ".github/workflows/build.yml"
+      - "COMMON.glb"
+      - "banner_audio.wav"
+      - "icon.png"
+
+env:
+  # ---------------------------- settings ----------------------------
+  UPSTREAM_REPO: "2b-zipper/TriCord"
+  UPSTREAM_REF: ${{ inputs.upstream_ref || 'v0.6.1' }}
+  PATCH_GLOB: "tricord-*.patch"
+  PATCH_STRIP: "2"
+  DKP_PACKAGES: "3ds-dev 3ds-curl 3ds-mbedtls 3ds-zlib"
+  APT_PACKAGES: "python3 python3-pip python3-pil ffmpeg"
+  MAKE_ARGS: "all cia"
+  CIA_TOOLS: "auto"
+  ARTIFACT_GLOBS: "*.cia *.3dsx"
+  APP_NAME: ""
+  VERSION_FILE: "resources/AppInfo"
+  PUBLISH_RELEASE: "true"
+  # ------------------------------------------------------------------
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates unzip zip patch build-essential cmake pkg-config ${APT_PACKAGES}
+
+      - name: Get this repository
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Get the upstream source
+        if: env.UPSTREAM_REPO != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_REF }}
+          path: src
+
+      - name: Choose the project folder
+        run: |
+          if [ -n "$UPSTREAM_REPO" ]; then
+            echo "SRC_DIR=src" >> "$GITHUB_ENV"
+          else
+            echo "SRC_DIR=repo" >> "$GITHUB_ENV"
+          fi
+
+      - name: Apply the patch
+        if: env.UPSTREAM_REPO != ''
+        run: |
+          patch_file=$(ls repo/${PATCH_GLOB} 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$patch_file" ]; then
+            echo "No patch matches '${PATCH_GLOB}', building the upstream source as it is."
+            exit 0
+          fi
+          echo "Using $patch_file"
+          cd src
+          patch -p"${PATCH_STRIP}" < "../$patch_file"
+
+      - name: Install the libraries
+        run: |
+          dkp-pacman -Syu --noconfirm --needed ${DKP_PACKAGES} || echo "⚠️ dkp-pacmanの同期に失敗しましたが、コンテナ内の既存ライブラリで続行します。"
+
+      - name: Decide whether makerom and bannertool are needed
+        run: |
+          need=no
+          case "$CIA_TOOLS" in
+            yes) need=yes ;;
+            no) need=no ;;
+            *) if [ -f "$SRC_DIR/Makefile" ] && grep -qiE 'makerom|bannertool' "$SRC_DIR/Makefile"; then need=yes; fi ;;
+          esac
+          echo "NEED_CIA_TOOLS=$need" >> "$GITHUB_ENV"
+          echo "makerom and bannertool needed: $need"
+
+      - name: Install makerom
+        if: env.NEED_CIA_TOOLS == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          need_source=1
+          url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/3DSGuy/Project_CTR/releases \
+            | grep -o '"browser_download_url": *"[^"]*"' | cut -d'"' -f4 \
+            | grep -i 'makerom' | grep -i 'ubuntu' | grep -i 'x86_64' | head -n 1 || true)
+          if [ -n "$url" ]; then
+            echo "Downloading $url"
+            curl -fsSL -o makerom.zip "$url"
+            unzip -o makerom.zip -d makerom-bin
+            install -m 755 "$(find makerom-bin -type f -name makerom | head -n 1)" /usr/local/bin/makerom
+            if ! ldd /usr/local/bin/makerom 2>&1 | grep -qi 'not found'; then
+              need_source=0
+            else
+              echo "The prebuilt makerom does not run here, so it will be built from source."
+              rm -f /usr/local/bin/makerom
+            fi
+          fi
+          if [ "$need_source" = "1" ]; then
+            git clone --depth 1 https://github.com/3DSGuy/Project_CTR.git
+            make -C Project_CTR/makerom deps
+            make -C Project_CTR/makerom -j"$(nproc)"
+            install -m 755 "$(find Project_CTR/makerom -type f -name makerom -perm -u+x | head -n 1)" /usr/local/bin/makerom
+          fi
+          if ldd /usr/local/bin/makerom 2>&1 | grep -qi 'not found'; then
+            echo "makerom cannot run in this container"
+            ldd /usr/local/bin/makerom
+            exit 1
+          fi
+          echo "makerom is installed: $(command -v makerom)"
+
+      - name: Install bannertool
+        if: env.NEED_CIA_TOOLS == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/Steveice10/bannertool/releases/latest \
+            | grep -o '"browser_download_url": *"[^"]*"' | cut -d'"' -f4 | head -n 1 || true)
+          installed=0
+          if [ -n "$url" ]; then
+            echo "Downloading $url"
+            curl -fsSL -o bannertool.zip "$url"
+            unzip -o bannertool.zip -d bannertool-bin
+            bin=$(find bannertool-bin -type f -path '*linux*' -name bannertool | head -n 1 || true)
+            if [ -n "$bin" ]; then
+              install -m 755 "$bin" /usr/local/bin/bannertool
+              installed=1
+            fi
+          fi
+          if [ "$installed" = "0" ]; then
+            echo "No prebuilt Linux bannertool found, building it from source"
+            git clone --depth 1 --recursive https://github.com/carstene1ns/3ds-bannertool.git
+            cmake -S 3ds-bannertool -B bannertool-build
+            cmake --build bannertool-build -j"$(nproc)"
+            install -m 755 "$(find bannertool-build -type f -name bannertool | head -n 1)" /usr/local/bin/bannertool
+          fi
+
+      - name: Copy assets & Generate 3D banner (banner.bnr)
+        if: env.NEED_CIA_TOOLS == 'yes'
+        run: |
+          set -e
+
+          # 1. 古い壊れたバナーが残っていたら削除
+          rm -f "$SRC_DIR/banner.bnr" "$SRC_DIR/COMMON.cgfx" "repo/banner.bnr" "$SRC_DIR/banner_audio_3ds.wav"
+
+          # 2. repo/ から $SRC_DIR/ へ必要ファイルをコピー
+          if [ "$SRC_DIR" != "repo" ]; then
+            for f in COMMON.glb banner_audio.wav icon.png app.rsf; do
+              if [ -f "repo/$f" ]; then
+                echo "Copying repo/$f -> $SRC_DIR/$f"
+                cp -f "repo/$f" "$SRC_DIR/$f"
+              fi
+            done
+          fi
+
+          # 3. 必須ファイル存在チェック（見つからない場合は中身を表示して停止）
+          if [ ! -f "$SRC_DIR/COMMON.glb" ]; then
+            echo "❌ Error: COMMON.glb が見つかりません。"
+            echo "--- repo/ の中身 ---"
+            ls -la repo/ || true
+            echo "--- $SRC_DIR/ の中身 ---"
+            ls -la "$SRC_DIR/" || true
+            exit 1
+          fi
+          if [ ! -f "$SRC_DIR/banner_audio.wav" ]; then
+            echo "❌ Error: banner_audio.wav が見つかりません。"
+            echo "--- repo/ の中身 ---"
+            ls -la repo/ || true
+            exit 1
+          fi
+
+          # 4. 音声を3DS仕様に強制変換（16bit PCM / 22050Hz / モノラル / 最大2.9秒）
+          echo "Converting banner_audio.wav to 3DS-safe PCM WAV..."
+          ffmpeg -y -i "$SRC_DIR/banner_audio.wav" -t 2.9 -ac 1 -ar 22050 -sample_fmt s16 "$SRC_DIR/banner_audio_3ds.wav"
+
+          # 5. pycgfx のインストールと変換
+          echo "Installing pycgfx..."
+          python3 -m pip install --break-system-packages pycgfx || python3 -m pip install pycgfx
+
+          echo "Converting $SRC_DIR/COMMON.glb -> $SRC_DIR/COMMON.cgfx"
+          pycgfx "$SRC_DIR/COMMON.glb" "$SRC_DIR/COMMON.cgfx"
+
+          # 6. bannertool で正規の banner.bnr を生成
+          echo "Generating $SRC_DIR/banner.bnr"
+          bannertool makebanner -ci "$SRC_DIR/COMMON.cgfx" -a "$SRC_DIR/banner_audio_3ds.wav" -o "$SRC_DIR/banner.bnr"
+
+          # 7. 生成確認とサイズチェック
+          ls -lh "$SRC_DIR/COMMON.cgfx" "$SRC_DIR/banner_audio_3ds.wav" "$SRC_DIR/banner.bnr"
+          BNR_SIZE=$(stat -c%s "$SRC_DIR/banner.bnr")
+          echo "banner.bnr size: ${BNR_SIZE} bytes"
+          if [ "$BNR_SIZE" -eq 0 ]; then
+            echo "❌ Error: banner.bnr のサイズが 0 バイトです"
+            exit 1
+          fi
+          if [ "$BNR_SIZE" -ge 716800 ]; then
+            echo "❌ Error: banner.bnr が 700KB (716800 bytes) を超えています。モデルやテクスチャを軽くしてください。"
+            exit 1
+          fi
+
+      - name: Build
+        working-directory: ${{ env.SRC_DIR }}
+        run: make -j"$(nproc)" ${MAKE_ARGS}
+
+      - name: Work out the name, version and files
+        id: info
+        working-directory: ${{ env.SRC_DIR }}
+        run: |
+          name="$APP_NAME"
+          if [ -z "$name" ] && [ -f Makefile ]; then
+            name=$(sed -n 's/^TARGET[[:space:]]*[:?]*=[[:space:]]*\([^[:space:]#]*\).*/\1/p' Makefile | head -n 1)
+          fi
+          [ -n "$name" ] || name=$(basename "$PWD")
+
+          version=""
+          if [ -f "$VERSION_FILE" ]; then
+            major=$(sed -n 's/^APP_VERSION_MAJOR[[:space:]]*=[[:space:]]*//p' "$VERSION_FILE" | tr -d '\r[:space:]')
+            minor=$(sed -n 's/^APP_VERSION_MINOR[[:space:]]*=[[:space:]]*//p' "$VERSION_FILE" | tr -d '\r[:space:]')
+            micro=$(sed -n 's/^APP_VERSION_MICRO[[:space:]]*=[[:space:]]*//p' "$VERSION_FILE" | tr -d '\r[:space:]')
+            if [ -n "$major" ] && [ -n "$minor" ] && [ -n "$micro" ]; then
+              version="$major.$minor.$micro"
+            fi
+          fi
+          if [ -z "$version" ] && [ -f Makefile ]; then
+            version=$(sed -n 's/^\(APP_\)\{0,1\}VERSION[[:space:]]*[:?]*=[[:space:]]*\([0-9][0-9A-Za-z._-]*\).*/\2/p' Makefile | head -n 1)
+          fi
+          if [ -z "$version" ]; then
+            version=$(git describe --tags --always 2>/dev/null || true)
+          fi
+          [ -n "$version" ] || version=$(echo "$GITHUB_SHA" | cut -c1-7)
+          version="${version#v}"
+          version=$(echo "$version" | tr ' /' '__')
+
+          {
+            echo "name=$name"
+            echo "version=$version"
+            echo "paths<<PATHS_END"
+            for glob in $ARTIFACT_GLOBS; do echo "$SRC_DIR/$glob"; done
+            echo "PATHS_END"
+          } >> "$GITHUB_OUTPUT"
+          echo "name=$name version=$version"
+
+      - name: Keep the results
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.info.outputs.name }}-${{ steps.info.outputs.version }}
+          path: ${{ steps.info.outputs.paths }}
+          if-no-files-found: error
+
+      - name: Publish a release
+        if: env.PUBLISH_RELEASE == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.info.outputs.version }}
+          name: ${{ steps.info.outputs.name }} ${{ steps.info.outputs.version }}
+          files: ${{ steps.info.outputs.paths }}
