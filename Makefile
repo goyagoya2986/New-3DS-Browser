@@ -38,12 +38,15 @@ $(SOURCES)/aac/libfaad/%.o: CFLAGS += -I$(SOURCES)/aac/libfaad -DHAVE_INTTYPES_H
 APP_TITLE   := 3DS Browser
 APP_AUTHOR  := ごーや
 APP_ICON    := icon.png
+# カーソルを合わせた時の音(3秒以内, 16bit WAV)
+APP_SOUND   := banner_audio.wav
 
 cia: $(TARGET).elf
-	python3 -c 'from PIL import Image; icon = Image.open("$(APP_ICON)").convert("RGBA"); icon.resize((48, 48), Image.Resampling.LANCZOS).save("icon_48.png")'
+	python3 -c 'from PIL import Image; Image.open("$(APP_ICON)").convert("RGBA").resize((48, 48), Image.Resampling.LANCZOS).save("icon_48.png")'
+	bannertool makebanner -ci banner.cgfx -a $(APP_SOUND) -o banner.bnr
 	bannertool makesmdh -s "$(APP_TITLE)" -l "$(APP_TITLE)" -p "$(APP_AUTHOR)" -i icon_48.png -o icon.icn
-	makerom -f cia -o $(TARGET).cia -elf $(TARGET).elf -rsf app.rsf -banner banner.bnr -icon icon.icn
-	rm -f icon_48.png icon.icn
+	makerom -f cia -o $(TARGET).cia -elf $(TARGET).elf -rsf app.rsf -banner banner.bnr -icon icon.icn -major 1 -minor 1 -micro 0
+	rm -f icon_48.png banner.bnr icon.icn
 
 clean:
 	rm -f $(OBJ) $(TARGET).elf $(TARGET).3dsx $(TARGET).cia
