@@ -182,7 +182,29 @@ jobs:
           git clone https://github.com/skyfloogle/pycgfx.git /tmp/pycgfx
           git -C /tmp/pycgfx checkout 6c2e0cd53a5f4c3265b9aa9a1f30806f8291116e
           rm -f "$res/banner.cgfx"
-          python3 /tmp/pycgfx/main.py repo/COMMON.glb "$res/banner.cgfx"
+          python3 - <<'PY'
+          # pycgfx は名前の重複や日本語名で落ちるので、該当する名前だけ付け直す
+          import json, struct
+          d = open('repo/COMMON.glb', 'rb').read()
+          n = struct.unpack_from('<I', d, 12)[0]
+          j = json.loads(d[20:20 + n])
+          rest = d[20 + n:]
+          for kind in ('nodes', 'meshes', 'materials', 'images', 'animations'):
+              used = set()
+              for i, item in enumerate(j.get(kind, [])):
+                  name = item.get('name') or ''
+                  if not name or not name.isascii() or name in used:
+                      item['name'] = f'{kind}_{i}'
+                      while item['name'] in used:
+                          item['name'] += '_'
+                      print(f'{kind}[{i}]: {name!r} -> {item["name"]!r}')
+                  used.add(item['name'])
+          t = json.dumps(j).encode()
+          t += b' ' * (-len(t) % 4)
+          head = struct.pack('<4sII', b'glTF', 2, 20 + len(t) + len(rest)) + struct.pack('<I4s', len(t), b'JSON')
+          open('/tmp/COMMON_fixed.glb', 'wb').write(head + t + rest)
+          PY
+          python3 /tmp/pycgfx/main.py /tmp/COMMON_fixed.glb "$res/banner.cgfx"
 
           size=$(stat -c%s "$res/banner.cgfx")
           echo "banner.cgfx: ${size} bytes"
