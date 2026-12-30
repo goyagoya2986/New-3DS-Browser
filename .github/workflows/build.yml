@@ -171,7 +171,10 @@ jobs:
           done
 
           # アイコン(無ければ元のまま)
-          if [ -f repo/icon.png ]; then cp -f repo/icon.png "$res/icon.png"; fi
+          if [ -f repo/icon.png ]; then
+            # 中身が JPEG などでも通るように、48x48 の本物の PNG に変換する
+            python3 -c "from PIL import Image; import sys; Image.open('repo/icon.png').convert('RGBA').resize((48, 48), Image.LANCZOS).save(sys.argv[1], 'PNG')" "$res/icon.png"
+          fi
 
           # 音声: TriCord の Makefile は resources/audio.wav を使う(cwav があると優先されるので消す)
           rm -f "$res/audio.cwav"
