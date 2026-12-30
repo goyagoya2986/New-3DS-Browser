@@ -37,7 +37,7 @@ env:
   # Extra packages to install with apt (build tools the project needs). Empty = none.
   APT_PACKAGES: "python3 python3-pip python3-pil"
   # Arguments for make.
-  MAKE_ARGS: ""
+  MAKE_ARGS: "all cia"
   # "auto" installs makerom and bannertool when the Makefile mentions them (a project that makes a .cia).
   # Use "yes" or "no" to force it.
   CIA_TOOLS: "auto"
@@ -165,56 +165,44 @@ jobs:
           url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
             https://api.github.com/repos/Steveice10/bannertool/releases/latest \
             | grep -o '"browser_download_url": *"[^"]*"' | cut -d'"' -f4 | head -n 1 || true)
+          installed=0
           if [ -n "$url" ]; then
             echo "Downloading $url"
             curl -fsSL -o bannertool.zip "$url"
             unzip -o bannertool.zip -d bannertool-bin
-            install -m 755 "$(find bannertool-bin -type f -path '*linux*' -name bannertool | head -n 1)" /usr/local/bin/bannertool
-          else
-            echo "No prebuilt bannertool found, building it from source"
+            bin=$(find bannertool-bin -type f -path '*linux*' -name bannertool | head -n 1 || true)
+            if [ -n "$bin" ]; then
+              install -m 755 "$bin" /usr/local/bin/bannertool
+              installed=1
+            fi
+          fi
+          if [ "$installed" = "0" ]; then
+            echo "No prebuilt Linux bannertool found, building it from source"
             git clone --depth 1 --recursive https://github.com/carstene1ns/3ds-bannertool.git
             cmake -S 3ds-bannertool -B bannertool-build
             cmake --build bannertool-build -j"$(nproc)"
             install -m 755 "$(find bannertool-build -type f -name bannertool | head -n 1)" /usr/local/bin/bannertool
           fi
 
-      - name: Generate 3D banner (COMMON.glb + banner_audio.wav -> banner.bnr)
+      - name: Copy prebuilt assets (banner.bnr, icon.png, app.rsf)
         if: env.NEED_CIA_TOOLS == 'yes'
         run: |
           set -e
-
-          # 古い壊れたバナーが残っていたら必ず削除
-          rm -f "$SRC_DIR/banner.bnr" "$SRC_DIR/COMMON.cgfx" "repo/banner.bnr"
-
-          # repo/ と $SRC_DIR/ の両方からファイルを探し、見つかれば $SRC_DIR/ に統一
-          if [ -f "repo/COMMON.glb" ] && [ "$SRC_DIR" != "repo" ]; then
-            cp -f "repo/COMMON.glb" "$SRC_DIR/COMMON.glb"
-          fi
-          if [ -f "repo/banner_audio.wav" ] && [ "$SRC_DIR" != "repo" ]; then
-            cp -f "repo/banner_audio.wav" "$SRC_DIR/banner_audio.wav"
+          if [ "$SRC_DIR" != "repo" ]; then
+            for f in banner.bnr icon.png app.rsf; do
+              if [ -f "repo/$f" ]; then
+                echo "Copying repo/$f -> $SRC_DIR/$f"
+                cp -f "repo/$f" "$SRC_DIR/$f"
+              fi
+            done
           fi
 
-          # 見つからない場合は素通りせずエラーで止める
-          if [ ! -f "$SRC_DIR/COMMON.glb" ]; then
-            echo "❌ Error: COMMON.glb が見つかりません ($SRC_DIR/COMMON.glb および repo/COMMON.glb)"
-            exit 1
-          fi
-          if [ ! -f "$SRC_DIR/banner_audio.wav" ]; then
-            echo "❌ Error: banner_audio.wav が見つかりません ($SRC_DIR/banner_audio.wav および repo/banner_audio.wav)"
+          if [ ! -f "$SRC_DIR/banner.bnr" ]; then
+            echo "❌ Error: banner.bnr が見つかりません ($SRC_DIR/banner.bnr および repo/banner.bnr)"
             exit 1
           fi
 
-          echo "Installing pycgfx..."
-          python3 -m pip install --break-system-packages pycgfx || python3 -m pip install pycgfx
-
-          echo "Converting $SRC_DIR/COMMON.glb -> $SRC_DIR/COMMON.cgfx"
-          pycgfx "$SRC_DIR/COMMON.glb" "$SRC_DIR/COMMON.cgfx"
-
-          echo "Generating $SRC_DIR/banner.bnr"
-          bannertool makebanner -ci "$SRC_DIR/COMMON.cgfx" -a "$SRC_DIR/banner_audio.wav" -o "$SRC_DIR/banner.bnr"
-
-          # 生成確認とサイズチェック（3DSの上限は700KB）
-          ls -lh "$SRC_DIR/COMMON.cgfx" "$SRC_DIR/banner.bnr"
+          ls -lh "$SRC_DIR/banner.bnr"
           BNR_SIZE=$(stat -c%s "$SRC_DIR/banner.bnr")
           echo "banner.bnr size: ${BNR_SIZE} bytes"
           if [ "$BNR_SIZE" -eq 0 ]; then
