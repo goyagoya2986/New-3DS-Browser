@@ -38,6 +38,8 @@ u32 __ctru_heap_size = 48 * 1024 * 1024;
 #define DATA_DIR  "sdmc:/3ds/3dsbrowser"
 #define HIST_FILE "sdmc:/3ds/3dsbrowser/history.txt"
 #define TABS_FILE "sdmc:/3ds/3dsbrowser/tabs.txt"
+#define COOKIE_FILE "sdmc:/3ds/3dsbrowser/cookies.txt"
+#define BOOK_FILE "sdmc:/3ds/3dsbrowser/bookmarks.txt"
 
 #define COL_BG    C2D_Color32(255, 255, 255, 255)
 #define COL_TEXT  C2D_Color32(20, 20, 20, 255)
@@ -103,7 +105,7 @@ static int show_bar = 1;
 static int ui_dirty = 1;
 
 /* ---------- メニュー・タブ・永続履歴 ---------- */
-enum { MENU_NONE = 0, MENU_MAIN = 1, MENU_TABS = 2, MENU_HIST = 3, MENU_SETTINGS = 4 };
+enum { MENU_NONE = 0, MENU_MAIN = 1, MENU_TABS = 2, MENU_HIST = 3, MENU_SETTINGS = 4, MENU_BOOK = 5 };
 static int menu_mode = MENU_NONE;
 static int hist_scroll = 0;
 
@@ -721,6 +723,7 @@ static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
                  char *ctype, size_t cts, char *finalurl, size_t fsz, long *out_code) {
     ctype[0] = 0;
     if (out_code) *out_code = 0;
+    int first = !g_curl; /* 保存した Cookie は最初の1回だけ読む */
     if (!g_curl) g_curl = curl_easy_init();
     if (!g_curl) { snprintf(status, sizeof status, "curl初期化失敗"); return 0; }
     curl_easy_reset(g_curl);
@@ -741,7 +744,7 @@ static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
     curl_easy_setopt(g_curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(g_curl, CURLOPT_SSL_ENABLE_ALPN, 0L);
     curl_easy_setopt(g_curl, CURLOPT_ACCEPT_ENCODING, "");
-    curl_easy_setopt(g_curl, CURLOPT_COOKIEFILE, "");
+    curl_easy_setopt(g_curl, CURLOPT_COOKIEFILE, first ? COOKIE_FILE : "");
     curl_easy_setopt(g_curl, CURLOPT_WRITEFUNCTION, on_curl_body);
     curl_easy_setopt(g_curl, CURLOPT_WRITEDATA, &wctx);
     curl_easy_setopt(g_curl, CURLOPT_HEADERFUNCTION, on_curl_header);
@@ -752,6 +755,11 @@ static int fetch(const char *url0, const char *post, size_t limit, Buf *out,
     }
 
     CURLcode res = curl_easy_perform(g_curl);
+    /* Cookie を SD に書き出す */
+    ensure_data_dir();
+    curl_easy_setopt(g_curl, CURLOPT_COOKIEJAR, COOKIE_FILE);
+    curl_easy_setopt(g_curl, CURLOPT_COOKIELIST, "FLUSH");
+    curl_easy_setopt(g_curl, CURLOPT_COOKIEJAR, NULL);
     long code = 0;
     char *eff = NULL;
     curl_easy_getinfo(g_curl, CURLINFO_RESPONSE_CODE, &code);
@@ -1786,7 +1794,7 @@ static void kbd_rect(int id, float *x, float *y, float *w, float *h) {
     } else if (id == KB_SHIFT || id == KB_DEL) {
         *x = id == KB_SHIFT ? 0 : 272; *y = KB_KEY_Y + 2 * KB_KEY_H; *w = 48; *h = KB_KEY_H;
     } else {
-        static const short bx[] = { 0, 48, 96, 128, 192, 224, 272, 320 };
+        static const short bx[] = { 0, 48, 96, 128, 176, 208, 272, 320 };
         int c = id - KB_NUM;
         *x = bx[c]; *y = 202; *w = bx[c + 1] - bx[c]; *h = 38;
     }
@@ -1907,6 +1915,7 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
     size_t conv_start = 0;          /* 変換候補が置き換える位置 */
     int conv_mode = 0;              /* 1: 候補欄は変換結果 */
     int do_convert = 0;
+    const char *msg = NULL;   /* 変換できない理由(候補欄に出す) */
 
     char last_buf[512];
     snprintf(last_buf, sizeof last_buf, "%s", buf);
@@ -2007,7 +2016,7 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
             num = num ? 0 : 1;
         } else if (act == KB_LEFT) {
             /* 長押し側で処理済み */
-        } else if (act >= KB_CAND0 && act < KB_HTTPS) {
+        } else if (act >= KB_CAND0 && act < KB_CANCEL) {
             int idx = act - KB_CAND0;
             if (idx < n_cands) {
                 if (conv_mode) {
@@ -2035,6 +2044,7 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
         /* 入力が変わったら候補欄は通常の予測に戻る */
         if (strcmp(buf, last_buf) != 0) {
             conv_mode = 0;
+            msg = NULL;
             snprintf(last_buf, sizeof last_buf, "%s", buf);
         }
         if (strlen(buf) < fixed_len) fixed_len = strlen(buf);
@@ -2054,6 +2064,12 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
                 n_cands = got;
                 conv_start = st;
                 conv_mode = 1;
+                msg = NULL;
+            } else if (buf[st]) {
+                msg = "変換できませんでした(通信を確認)";
+            } else {
+                msg = input_mode ? "変換するかながありません" : "下の「英数」を「かな」にして入力";
+                n_cands = 0;
             }
         }
 
@@ -2096,6 +2112,11 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
             if (short_c[0]) kbd_button(KB_CAND0 + c, short_c, COL_KBKEY, COL_KBACC, 0.48f, lit == KB_CAND0 + c);
         }
 
+        if (msg) {
+            kbd_round(2.0f, 34.0f, 316.0f, 21.0f, 4, COL_KBKEY);
+            kbd_label(0.0f, 32.0f, 320.0f, 24.0f, msg, COL_KBACC, 0.48f);
+        }
+
         static const struct { int id; const char *label; } tools[] = {
             { KB_CANCEL, "中止" }, { KB_LEFT, "←" }, { KB_RIGHT, "→" },
             { KB_HTTPS, "https://" }, { KB_COM, ".com" }, { KB_JP, ".jp" },
@@ -2116,7 +2137,7 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
         kbd_button(KB_SLASH, "/",    COL_KBKEY, COL_KBINK, 0.75f, lit == KB_SLASH);
         kbd_button(KB_SPACE, "空白", COL_KBKEY, COL_KBINK, 0.5f,  lit == KB_SPACE);
         kbd_button(KB_DOT,   ".",    COL_KBKEY, COL_KBINK, 0.85f, lit == KB_DOT);
-        kbd_button(KB_CONV,  "変換", COL_KBSUB, COL_KBINK, 0.52f, lit == KB_CONV);
+        kbd_button(KB_CONV,  "漢字変換", COL_KBSUB, COL_KBINK, 0.52f, lit == KB_CONV);
         kbd_button(KB_OK,    "確定", COL_KBACC, COL_KBKEY, 0.55f, lit == KB_OK);
 
         /* 指で隠れる文字キーは、上に大きく出して見せる */
@@ -2433,6 +2454,63 @@ static void draw_menu_btn(float x, float y, float w, float h, const char *label,
     }
 }
 
+/* ---------- お気に入り ---------- */
+#define BOOK_MAX 100
+static SavedHistItem books[BOOK_MAX];
+static int n_books = 0, book_scroll = 0, book_delete = 0;
+
+static void clear_cookies(void) {
+    if (g_curl) curl_easy_setopt(g_curl, CURLOPT_COOKIELIST, "ALL");
+    remove(COOKIE_FILE);
+    snprintf(status, sizeof status, "Cookieをすべて削除しました");
+    ui_dirty = 1;
+}
+
+static void save_books(void) {
+    ensure_data_dir();
+    FILE *fp = fopen(BOOK_FILE, "w");
+    if (!fp) { snprintf(status, sizeof status, "お気に入りを保存できません"); return; }
+    for (int i = 0; i < n_books; i++) fprintf(fp, "%s\t%s\n", books[i].title, books[i].url);
+    fclose(fp);
+}
+
+static void load_books(void) {
+    FILE *fp = fopen(BOOK_FILE, "r");
+    if (!fp) return;
+    static char line[TITLE_MAX + URL_MAX + 8];
+    while (n_books < BOOK_MAX && fgets(line, sizeof line, fp)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *tab = strchr(line, '\t');
+        if (!tab || !tab[1]) continue;
+        *tab = 0;
+        snprintf(books[n_books].title, TITLE_MAX, "%.*s", TITLE_MAX - 1, line);
+        snprintf(books[n_books].url, URL_MAX, "%.*s", URL_MAX - 1, tab + 1);
+        n_books++;
+    }
+    fclose(fp);
+}
+
+static void add_book(void) {
+    if (!cur_url[0]) { snprintf(status, sizeof status, "登録するページがありません"); return; }
+    for (int i = 0; i < n_books; i++)
+        if (!strcmp(books[i].url, cur_url)) { snprintf(status, sizeof status, "登録済みです"); return; }
+    if (n_books >= BOOK_MAX) { snprintf(status, sizeof status, "お気に入りは100件までです"); return; }
+    snprintf(books[n_books].url, URL_MAX, "%.*s", URL_MAX - 1, cur_url);
+    snprintf(books[n_books].title, TITLE_MAX, "%.*s", TITLE_MAX - 1, doc.title[0] ? doc.title : cur_url);
+    for (char *c = books[n_books].title; *c; c++)
+        if (*c == '\t' || *c == '\r' || *c == '\n') *c = ' ';
+    n_books++;
+    save_books();
+    snprintf(status, sizeof status, "お気に入りに登録しました");
+}
+
+static void remove_book(int i) {
+    memmove(&books[i], &books[i + 1], (size_t)(n_books - i - 1) * sizeof books[0]);
+    n_books--;
+    if (book_scroll >= n_books && book_scroll >= 4) book_scroll -= 4;
+    save_books();
+}
+
 /* ハンバーガーメニューのオーバーレイ描画 */
 static void draw_menu_overlay(void) {
     if (menu_mode == MENU_NONE) return;
@@ -2449,16 +2527,19 @@ static void draw_menu_overlay(void) {
     if (menu_mode == MENU_TABS) header = "タブ管理 (最大5つ)";
     else if (menu_mode == MENU_HIST) header = "履歴 (SDカード保存)";
     else if (menu_mode == MENU_SETTINGS) header = "設定";
+    else if (menu_mode == MENU_BOOK) header = book_delete ? "お気に入り(タップで削除)" : "お気に入り";
     draw_menu_text(header, 18.0f, 12.0f, 0.48f, COL_TBTX);
     draw_menu_btn(274.0f, 10.0f, 32.0f, 20.0f, "×", COL_DANGER);
 
     if (menu_mode == MENU_MAIN) {
-        draw_menu_btn(24.0f, 44.0f, 272.0f, 32.0f, "タブ一覧 / 新規タブ", COL_TB);
+        draw_menu_btn(24.0f, 38.0f, 272.0f, 30.0f, "タブ一覧 / 新規タブ", COL_TB);
         char hlabel[64];
+        snprintf(hlabel, sizeof hlabel, "お気に入り (%d件)", n_books);
+        draw_menu_btn(24.0f, 72.0f, 272.0f, 30.0f, hlabel, COL_TB);
         snprintf(hlabel, sizeof hlabel, "履歴を見る (%d件)", n_saved_hist);
-        draw_menu_btn(24.0f, 84.0f, 272.0f, 32.0f, hlabel, COL_TB);
-        draw_menu_btn(24.0f, 124.0f, 272.0f, 32.0f, "設定 (検索エンジン・画像表示)", COL_TB);
-        draw_menu_text("ヒント: 下画面の上端から下スワイプでURL入力", 24.0f, 168.0f, 0.38f, COL_TEXT);
+        draw_menu_btn(24.0f, 106.0f, 272.0f, 30.0f, hlabel, COL_TB);
+        draw_menu_btn(24.0f, 140.0f, 272.0f, 30.0f, "設定 (検索エンジン・画像・Cookie)", COL_TB);
+        draw_menu_text("ヒント: 下画面の上端から下スワイプでURL入力", 24.0f, 176.0f, 0.38f, COL_TEXT);
     } else if (menu_mode == MENU_TABS) {
         for (int i = 0; i < MAX_TABS; i++) {
             float y = 36.0f + i * 25.0f;
@@ -2478,11 +2559,32 @@ static void draw_menu_overlay(void) {
         }
         draw_menu_btn(18.0f, 162.0f, 136.0f, 24.0f, "+ 新規タブ", COL_TB);
         draw_menu_btn(166.0f, 162.0f, 136.0f, 24.0f, "戻る", COL_BORD);
-    } else if (menu_mode == MENU_HIST && confirm_clear) {
-        draw_menu_text("履歴をすべて削除しますか？", 40.0f, 60.0f, 0.55f, COL_TEXT);
-        draw_menu_text("元に戻せません", 40.0f, 88.0f, 0.45f, COL_DANGER);
+    } else if (confirm_clear) {
+        draw_menu_text(confirm_clear == 2 ? "Cookieをすべて削除しますか？" : "履歴をすべて削除しますか？", 40.0f, 60.0f, 0.55f, COL_TEXT);
+        draw_menu_text(confirm_clear == 2 ? "ログイン状態も消えます" : "元に戻せません", 40.0f, 88.0f, 0.45f, COL_DANGER);
         draw_menu_text("A: 削除    B: 撤回", 40.0f, 130.0f, 0.55f, COL_TEXT);
+    } else if (menu_mode == MENU_BOOK) {
+        if (n_books == 0) draw_menu_text("まだ登録がありません", 24.0f, 70.0f, 0.46f, COL_TEXT);
+        for (int r = 0; r < 4 && book_scroll + r < n_books; r++) {
+            float y = 38.0f + r * 30.0f;
+            C2D_DrawRectSolid(18.0f, y, 0.0f, 284.0f, 26.0f,
+                              book_delete ? C2D_Color32(255, 225, 225, 255) : C2D_Color32(236, 239, 246, 255));
+            char stitle[56];
+            shorten(stitle, sizeof stitle, books[book_scroll + r].title, 34);
+            draw_menu_text(stitle, 22.0f, y + 6.0f, 0.42f, COL_LINK);
+        }
+        draw_menu_btn(18.0f, 162.0f, 50.0f, 24.0f, "前へ", COL_TB);
+        draw_menu_btn(72.0f, 162.0f, 50.0f, 24.0f, "次へ", COL_TB);
+        draw_menu_btn(128.0f, 162.0f, 62.0f, 24.0f, "登録", COL_OK);
+        draw_menu_btn(194.0f, 162.0f, 54.0f, 24.0f, book_delete ? "完了" : "削除", COL_DANGER);
+        draw_menu_btn(252.0f, 162.0f, 50.0f, 24.0f, "戻る", COL_BORD);
     } else if (menu_mode == MENU_HIST) {
+        if (n_saved_hist) {
+            char pos[64];
+            int last = hist_scroll + 4 < n_saved_hist ? hist_scroll + 4 : n_saved_hist;
+            snprintf(pos, sizeof pos, "%d-%d / %d  L/R:40件送り", hist_scroll + 1, last, n_saved_hist);
+            draw_menu_text(pos, 140.0f, 13.0f, 0.38f, COL_TBTX);
+        }
         if (n_saved_hist == 0) {
             draw_menu_text("保存された履歴はありません", 24.0f, 70.0f, 0.46f, COL_TEXT);
         } else {
@@ -2503,23 +2605,25 @@ static void draw_menu_overlay(void) {
     } else if (menu_mode == MENU_SETTINGS) {
         char elbl[64];
         snprintf(elbl, sizeof elbl, "検索エンジン: %s (タップで切替)", engines[engine].name);
-        draw_menu_btn(20.0f, 40.0f, 280.0f, 26.0f, elbl, COL_TB);
+        draw_menu_btn(20.0f, 38.0f, 280.0f, 24.0f, elbl, COL_TB);
 
         char ilbl[64];
         snprintf(ilbl, sizeof ilbl, "画像の自動読み込み: %s", enable_images ? "ON (有効)" : "OFF (テキストのみ)");
-        draw_menu_btn(20.0f, 70.0f, 280.0f, 26.0f, ilbl, enable_images ? COL_TB : COL_BORD);
+        draw_menu_btn(20.0f, 64.0f, 280.0f, 24.0f, ilbl, enable_images ? COL_TB : COL_BORD);
 
         char mlbl[64];
         if (is_new3ds) snprintf(mlbl, sizeof mlbl, "拡張メモリ再起動: New 3DS では不要");
         else if (ext_mem_active) snprintf(mlbl, sizeof mlbl, "拡張メモリ: 有効 (%uMB)", app_mem_bytes >> 20);
         else snprintf(mlbl, sizeof mlbl, "拡張メモリモードで再起動 (今 %uMB)", app_mem_bytes >> 20);
-        draw_menu_btn(20.0f, 100.0f, 280.0f, 26.0f, mlbl, (is_new3ds || ext_mem_active) ? COL_BORD : COL_OK);
+        draw_menu_btn(20.0f, 90.0f, 280.0f, 24.0f, mlbl, (is_new3ds || ext_mem_active) ? COL_BORD : COL_OK);
+
+        draw_menu_btn(20.0f, 116.0f, 280.0f, 24.0f, "Cookieをすべて削除", COL_DANGER);
 
         char devinfo[80];
         snprintf(devinfo, sizeof devinfo, "機種判定: %s / 最大解像度: %dpx",
                  is_new3ds ? "New 3DS (804MHz)" : "Old 3DS (268MHz)", max_tex_side);
-        draw_menu_text(devinfo, 22.0f, 134.0f, 0.40f, COL_TEXT);
-        draw_menu_text("保存先: sdmc:/3ds/3dsbrowser/ (タブ自動保存)", 22.0f, 150.0f, 0.38f, COL_TEXT);
+        draw_menu_text(devinfo, 22.0f, 141.0f, 0.38f, COL_TEXT);
+        draw_menu_text("保存先: sdmc:/3ds/3dsbrowser/ (タブ自動保存)", 22.0f, 153.0f, 0.38f, COL_TEXT);
 
         draw_menu_btn(20.0f, 166.0f, 280.0f, 22.0f, "戻る", COL_BORD);
     }
@@ -2536,9 +2640,10 @@ static int handle_menu_touch(int px, int py) {
 
     if (menu_mode == MENU_MAIN) {
         if (px >= 24 && px <= 296) {
-            if (py >= 44 && py <= 76) { menu_mode = MENU_TABS; return 1; }
-            if (py >= 84 && py <= 116) { hist_scroll = 0; menu_mode = MENU_HIST; return 1; }
-            if (py >= 124 && py <= 156) { menu_mode = MENU_SETTINGS; return 1; }
+            if (py >= 38 && py <= 68) { menu_mode = MENU_TABS; return 1; }
+            if (py >= 72 && py <= 102) { book_scroll = book_delete = 0; menu_mode = MENU_BOOK; return 1; }
+            if (py >= 106 && py <= 136) { hist_scroll = 0; menu_mode = MENU_HIST; return 1; }
+            if (py >= 140 && py <= 170) { menu_mode = MENU_SETTINGS; return 1; }
         }
     } else if (menu_mode == MENU_TABS) {
         for (int i = 0; i < MAX_TABS; i++) {
@@ -2559,6 +2664,25 @@ static int handle_menu_touch(int px, int py) {
         if (py >= 162 && py <= 186) {
             if (px >= 18 && px <= 154) { menu_mode = MENU_NONE; new_tab(); return 1; }
             if (px >= 166 && px <= 302) { menu_mode = MENU_MAIN; return 1; }
+        }
+    } else if (menu_mode == MENU_BOOK) {
+        for (int r = 0; r < 4 && book_scroll + r < n_books; r++) {
+            float y = 38.0f + r * 30.0f;
+            if (px >= 18 && px <= 302 && py >= y && py <= y + 26.0f) {
+                if (book_delete) { remove_book(book_scroll + r); return 1; }
+                char u[URL_MAX];
+                snprintf(u, sizeof u, "%s", books[book_scroll + r].url);
+                menu_mode = MENU_NONE;
+                navigate(u, NULL);
+                return 1;
+            }
+        }
+        if (py >= 162 && py <= 186) {
+            if (px >= 18 && px <= 68) { if (book_scroll >= 4) book_scroll -= 4; }
+            else if (px >= 72 && px <= 122) { if (book_scroll + 4 < n_books) book_scroll += 4; }
+            else if (px >= 128 && px <= 190) { add_book(); ui_dirty = 1; }
+            else if (px >= 194 && px <= 248) { book_delete = !book_delete; }
+            else if (px >= 252 && px <= 302) { menu_mode = MENU_MAIN; }
         }
     } else if (menu_mode == MENU_HIST) {
         for (int r = 0; r < 4; r++) {
@@ -2581,13 +2705,13 @@ static int handle_menu_touch(int px, int py) {
         }
     } else if (menu_mode == MENU_SETTINGS) {
         if (px >= 20 && px <= 300) {
-            if (py >= 40 && py <= 66) {
+            if (py >= 38 && py <= 62) {
                 engine = (engine + 1) % N_ENGINES;
                 snprintf(status, sizeof status, "検索エンジン: %s", engines[engine].name);
                 ui_dirty = 1;
                 return 1;
             }
-            if (py >= 70 && py <= 96) {
+            if (py >= 64 && py <= 88) {
                 enable_images = !enable_images;
                 if (!enable_images) free_images();
                 relayout_keep();
@@ -2595,11 +2719,12 @@ static int handle_menu_touch(int px, int py) {
                 ui_dirty = 1;
                 return 1;
             }
-            if (py >= 100 && py <= 126) {
+            if (py >= 90 && py <= 114) {
                 menu_mode = MENU_NONE;
                 reboot_into_extended_mode();
                 return 1;
             }
+            if (py >= 116 && py <= 140) { confirm_clear = 2; return 1; }
             if (py >= 166 && py <= 188) {
                 menu_mode = MENU_MAIN;
                 return 1;
@@ -2744,6 +2869,7 @@ int main(void) {
     S0 = 16.0f / baseH;
     init_ui();
     load_history_file();
+    load_books();
 
     doc_init(&doc);
     if (load_tabs_file()) {
@@ -2785,8 +2911,15 @@ int main(void) {
         if (kd & KEY_START) break;
 
         if (confirm_clear) {
-            if (kd & KEY_A) { confirm_clear = 0; clear_saved_history(); }
+            if (kd & KEY_A) {
+                if (confirm_clear == 2) clear_cookies(); else clear_saved_history();
+                confirm_clear = 0;
+            }
             else if (kd & KEY_B) { confirm_clear = 0; ui_dirty = 1; }
+        } else if (menu_mode == MENU_HIST) {
+            /* L/R: 履歴を40件ずつ送る */
+            if (kd & KEY_L) { hist_scroll = hist_scroll >= 40 ? hist_scroll - 40 : 0; ui_dirty = 1; }
+            if ((kd & KEY_R) && hist_scroll + 40 < n_saved_hist) { hist_scroll += 40; ui_dirty = 1; }
         } else if (menu_mode == MENU_NONE) {
             circlePosition cp;
             hidCircleRead(&cp);
