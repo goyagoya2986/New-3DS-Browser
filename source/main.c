@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <malloc.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <curl/curl.h>
 #include <webp/decode.h>
 #define STBI_NO_STDIO
@@ -101,6 +102,7 @@ static float baseH = 30.0f;
 static float S0 = 0.53f;
 static float zoom = DEFAULT_ZOOM, panx, pany;
 static int sel = -1;
+static int sel_img = -1; /* 十字で選んでいる画像 */
 static int show_bar = 1;
 static int ui_dirty = 1;
 
@@ -1134,6 +1136,7 @@ static void install_doc(Doc *nd, const char *url) {
     last_img_err[0] = 0;
     ist = calloc((size_t)(nist ? nist : 1), sizeof(ImgSt));
     sel = -1;
+    sel_img = -1;
     layout();
     sync_cur_tab_state();
     ui_dirty = 1;
@@ -2291,6 +2294,7 @@ static void open_link(int lk) {
 
 static void tap_at(float cx, float cy) {
     int b = hit_box(cx, cy);
+    sel_img = -1;
     if (b < 0) { sel = -1; ui_dirty = 1; return; }
     const Box *bx = &boxes[b];
     const Item *it = &doc.items[bx->item];
@@ -2298,21 +2302,41 @@ static void tap_at(float cx, float cy) {
     if (it->link >= 0) { sel = it->link; open_link(it->link); }
 }
 
+/* 箱 b がカーソルの止まり先なら 1 (lk: リンク番号, img: 画像番号) */
+static int box_stop(int b, int *lk, int *img) {
+    const Box *bx = &boxes[b];
+    int l = doc.items[bx->item].link;
+    if (bx->kind == BK_IMG) { *lk = l; *img = doc.items[bx->item].a; return 1; }
+    if (l >= 0 && l < doc.nlinks && lfb[l] == b) { *lk = l; *img = -1; return 1; }
+    return 0;
+}
+
 static void select_link(int dir) {
-    if (doc.nlinks == 0) return;
-    int n = sel;
-    if (n < 0) {
-        float wy = pany / zoom;
-        n = -1;
-        for (int i = 0; i < doc.nlinks; i++)
-            if (lfb[i] >= 0 && boxes[lfb[i]].y >= wy) { n = i; break; }
-        if (n < 0) n = dir > 0 ? 0 : doc.nlinks - 1;
-        if (lfb[n] >= 0) { sel = n; focus_box(lfb[n]); ui_dirty = 1; return; }
+    int nb = nll > 0 ? lls[nll - 1].last : 0;
+    if (nb <= 0) return;
+    int cur = -1, lk, img;
+    if (sel_img >= 0) {
+        for (int b = 0; b < nb; b++)
+            if (boxes[b].kind == BK_IMG && doc.items[boxes[b].item].a == sel_img) { cur = b; break; }
+    } else if (sel >= 0 && sel < doc.nlinks) {
+        cur = lfb[sel];
     }
-    for (int k = 0; k < doc.nlinks; k++) {
-        n += dir;
-        if (n < 0 || n >= doc.nlinks) return;
-        if (lfb[n] >= 0) { sel = n; focus_box(lfb[n]); ui_dirty = 1; return; }
+    int b;
+    if (cur >= 0) {
+        b = cur + dir;
+    } else { /* 何も選んでいなければ、画面の先頭から */
+        float wy = pany / zoom;
+        for (b = 0; b < nb && boxes[b].y < wy; b++) {}
+        if (b >= nb) b = dir > 0 ? 0 : nb - 1;
+        dir = 1;
+    }
+    for (; b >= 0 && b < nb; b += dir) {
+        if (!box_stop(b, &lk, &img)) continue;
+        sel = lk;
+        sel_img = img;
+        focus_box(b);
+        ui_dirty = 1;
+        return;
     }
 }
 
@@ -2383,7 +2407,7 @@ static void draw_page(int bottom) {
                     C2D_DrawImageAt(s->im, sx, sy, 0.0f, NULL, sw / s->sub.width, sh / s->sub.height);
                 else
                     C2D_DrawRectSolid(sx, sy, 0.0f, sw, sh, COL_PH);
-                if (it->link >= 0 && it->link == sel) {
+                if (it->a == sel_img || (sel_img < 0 && it->link >= 0 && it->link == sel)) {
                     C2D_DrawRectSolid(sx, sy, 0.0f, sw, 2, COL_LINK);
                     C2D_DrawRectSolid(sx, sy + sh - 2, 0.0f, sw, 2, COL_LINK);
                     C2D_DrawRectSolid(sx, sy, 0.0f, 2, sh, COL_LINK);
@@ -2696,6 +2720,231 @@ static int show_history(char *out, size_t outsz) {
     C2D_TextBufDelete(tb);
     ui_dirty = 1;
     return result;
+}
+
+/* ---------- 画像メニュー / 拡大表示 / 保存 ---------- */
+#define IMG_FULL_BYTES (8 * 1024 * 1024)
+#define DL_DIR DATA_DIR "/downloads"
+
+static void iv_text(C2D_TextBuf tb, const char *s, float x, float y, float sz, u32 c) {
+    C2D_Text t;
+    if (!parse_line(&t, tb, s)) return;
+    C2D_TextOptimize(&t);
+    C2D_DrawText(&t, C2D_WithColor, x, y, 0.0f, sz, sz, c);
+}
+
+static void iv_message(C2D_TextBuf tb, const char *msg) {
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    C2D_TextBufClear(tb);
+    C2D_TargetClear(botT, C2D_Color32(20, 22, 30, 255));
+    C2D_SceneBegin(botT);
+    iv_text(tb, msg, 20, 110, 0.5f, C2D_Color32(255, 255, 255, 255));
+    C3D_FrameEnd(0);
+}
+
+/* 元の画像を受信する。失敗したら 0 (msg に理由) */
+static int iv_fetch(int idx, Buf *raw, char *msg, size_t msz) {
+    char ct[64] = "", fin[URL_MAX];
+    long code = 0;
+    if (!fetch(doc.imgs[idx].url, NULL, IMG_FULL_BYTES, raw, ct, sizeof ct, fin, sizeof fin, &code) ||
+        !raw->d || code >= 400) {
+        snprintf(msg, msz, "受信に失敗しました (HTTP %ld)", code);
+    } else if (raw->n >= IMG_FULL_BYTES) {
+        snprintf(msg, msz, "画像が大きすぎます (8MBまで)");
+    } else {
+        return 1;
+    }
+    free(raw->d);
+    memset(raw, 0, sizeof *raw);
+    return 0;
+}
+
+static void iv_download(C2D_TextBuf tb, int idx, char *msg, size_t msz) {
+    iv_message(tb, "ダウンロード中...");
+    Buf raw = {0};
+    if (!iv_fetch(idx, &raw, msg, msz)) return;
+    const unsigned char *d = (const unsigned char *)raw.d;
+    const char *ext = "bin";
+    if (raw.n > 12) {
+        if (!memcmp(d, "\x89PNG", 4)) ext = "png";
+        else if (d[0] == 0xFF && d[1] == 0xD8) ext = "jpg";
+        else if (!memcmp(d, "GIF8", 4)) ext = "gif";
+        else if (is_webp_data(d, raw.n)) ext = "webp";
+    }
+    if (!strcmp(ext, "bin")) {
+        snprintf(msg, msz, "対応していない形式です");
+        free(raw.d);
+        return;
+    }
+    ensure_data_dir();
+    mkdir(DL_DIR, 0777);
+    time_t now = time(NULL);
+    struct tm *tm = localtime(&now);
+    char name[80], path[160];
+    strftime(name, sizeof name, "img_%Y%m%d_%H%M%S", tm);
+    snprintf(path, sizeof path, DL_DIR "/%s.%s", name, ext);
+    FILE *fp = fopen(path, "wb");
+    int ok = fp && fwrite(raw.d, 1, raw.n, fp) == raw.n;
+    if (fp) ok = fclose(fp) == 0 && ok;
+    free(raw.d);
+    if (ok) snprintf(msg, msz, "保存: downloads/%s.%s", name, ext);
+    else { remove(path); snprintf(msg, msz, "保存に失敗しました"); }
+}
+
+/* その画像だけを表示する。ページの状態には触らないので、戻っても再読込しない */
+static void iv_view(C2D_TextBuf tb, int idx, char *msg, size_t msz) {
+    iv_message(tb, "画像を読み込み中...");
+    Buf raw = {0};
+    if (!iv_fetch(idx, &raw, msg, msz)) return;
+    const unsigned char *d = (const unsigned char *)raw.d;
+    int w = 0, h = 0, comp = 0, webp = is_webp_data(d, raw.n);
+    unsigned char *px = NULL, *small = NULL;
+    int ok = webp ? WebPGetInfo(d, raw.n, &w, &h) : stbi_info_from_memory(d, (int)raw.n, &w, &h, &comp);
+    if (ok && w > 0 && h > 0 && (long long)w * h <= max_img_pixels)
+        px = webp ? WebPDecodeRGBA(d, raw.n, &w, &h) : stbi_load_from_memory(d, (int)raw.n, &w, &h, &comp, 4);
+    free(raw.d);
+    if (!px) { snprintf(msg, msz, "この画像は表示できません (%dx%d)", w, h); return; }
+
+    int nw = w, nh = h;
+    if (w > 1024 || h > 1024) {
+        float f = 1024.0f / (float)(w > h ? w : h);
+        nw = (int)(w * f); nh = (int)(h * f);
+        if (nw < 1) nw = 1;
+        if (nh < 1) nh = 1;
+        small = downscale(px, w, h, nw, nh);
+    }
+    C3D_Tex tex;
+    int made = (nw == w && nh == h) || small;
+    if (made) made = C3D_TexInit(&tex, (u16)pow2_ge((unsigned)nw), (u16)pow2_ge((unsigned)nh), GPU_RGBA5551);
+    if (made) swizzle_rgba5551(small ? small : px, nw, nh, &tex);
+    free(small);
+    if (webp) WebPFree(px); else stbi_image_free(px);
+    if (!made) { snprintf(msg, msz, "メモリが足りません"); return; }
+    GSPGPU_FlushDataCache(tex.data, tex.size);
+    C3D_TexSetFilter(&tex, GPU_LINEAR, GPU_LINEAR);
+    Tex3DS_SubTexture sub = { (u16)nw, (u16)nh, 0.0f, 1.0f,
+                              (float)nw / tex.width, 1.0f - (float)nh / tex.height };
+    C2D_Image im = { &tex, &sub };
+
+    float zf = 1.0f, cx = nw / 2.0f, cy = nh / 2.0f;
+    int both = 0, lx = 0, ly = 0, touching = 0;
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 kd = hidKeysDown(), kh = hidKeysHeld();
+        if (kd & KEY_B) break;
+        if (kd & KEY_Y) both = !both;
+        if (kd & KEY_A) { zf = 1.0f; cx = nw / 2.0f; cy = nh / 2.0f; }
+        if (kh & KEY_R) zf *= 1.04f;
+        if (kh & KEY_L) zf /= 1.04f;
+        if (zf > 10.0f) zf = 10.0f;
+        if (zf < 0.5f) zf = 0.5f;
+
+        float H = both ? 480.0f : 240.0f;
+        float fit = 400.0f / nw;
+        if (nh * fit > H) fit = H / nh;
+        float sc = fit * zf;
+
+        circlePosition cp;
+        hidCircleRead(&cp);
+        if (cp.dx > 25 || cp.dx < -25) cx += cp.dx / 20.0f / sc;
+        if (cp.dy > 25 || cp.dy < -25) cy -= cp.dy / 20.0f / sc;
+        if (kh & KEY_DLEFT) cx -= 6 / sc;
+        if (kh & KEY_DRIGHT) cx += 6 / sc;
+        if (kh & KEY_DUP) cy -= 6 / sc;
+        if (kh & KEY_DDOWN) cy += 6 / sc;
+        touchPosition tp;
+        if (kh & KEY_TOUCH) {
+            hidTouchRead(&tp);
+            if (touching) { cx -= (tp.px - lx) / sc; cy -= (tp.py - ly) / sc; }
+            lx = tp.px; ly = tp.py; touching = 1;
+        } else {
+            touching = 0;
+        }
+        /* 画面より小さい向きは中央、大きい向きは端まで */
+        if (nw * sc <= 400.0f) cx = nw / 2.0f;
+        else { float m = 200.0f / sc; cx = cx < m ? m : cx > nw - m ? nw - m : cx; }
+        if (nh * sc <= H) cy = nh / 2.0f;
+        else { float m = H / 2 / sc; cy = cy < m ? m : cy > nh - m ? nh - m : cy; }
+
+        float x = 200.0f - cx * sc, y = H / 2 - cy * sc;
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        C2D_TextBufClear(tb);
+        C2D_TargetClear(topT, C2D_Color32(0, 0, 0, 255));
+        C2D_SceneBegin(topT);
+        C2D_DrawImageAt(im, x, y, 0.0f, NULL, sc, sc);
+        C2D_TargetClear(botT, C2D_Color32(0, 0, 0, 255));
+        C2D_SceneBegin(botT);
+        if (both) C2D_DrawImageAt(im, x - 40.0f, y - 240.0f, 0.0f, NULL, sc, sc);
+        iv_text(tb, "L/R:縮小拡大  A:全体  Y:上下画面  B:戻る", 8, 220, 0.42f, C2D_Color32(255, 255, 255, 255));
+        C3D_FrameEnd(0);
+    }
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW); /* GPU がテクスチャを使い終わるのを待つ */
+    C3D_FrameEnd(0);
+    C3D_TexDelete(&tex);
+}
+
+static void image_menu(int idx) {
+    if (idx < 0 || idx >= nist) return;
+    C2D_TextBuf tb = C2D_TextBufNew(1024);
+    if (!tb) return;
+    static const char *labels[] = { "拡大表示", "ダウンロード", "とじる" };
+    int cur = 0;
+    char msg[128] = "";
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 kd = hidKeysDown();
+        int act = -1;
+        if (kd & KEY_B) break;
+        if (kd & KEY_DUP) cur = (cur + 2) % 3;
+        if (kd & KEY_DDOWN) cur = (cur + 1) % 3;
+        if (kd & KEY_A) act = cur;
+        if (kd & KEY_TOUCH) {
+            touchPosition tp;
+            hidTouchRead(&tp);
+            for (int i = 0; i < 3; i++)
+                if (tp.px >= 40 && tp.px <= 280 && tp.py >= 40 + i * 50 && tp.py <= 80 + i * 50) act = cur = i;
+        }
+        if (act == 2) break;
+        if (act == 0) { msg[0] = 0; iv_view(tb, idx, msg, sizeof msg); continue; }
+        if (act == 1) { iv_download(tb, idx, msg, sizeof msg); continue; }
+
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        C2D_TextBufClear(tb);
+        C2D_TargetClear(topT, C2D_Color32(20, 22, 30, 255));
+        C2D_SceneBegin(topT);
+        if (ist[idx].st == 1) {
+            float sc = 380.0f / ist[idx].sub.width;
+            if (ist[idx].sub.height * sc > 220.0f) sc = 220.0f / ist[idx].sub.height;
+            C2D_DrawImageAt(ist[idx].im, 200 - ist[idx].sub.width * sc / 2, 120 - ist[idx].sub.height * sc / 2,
+                            0.0f, NULL, sc, sc);
+        }
+        C2D_TargetClear(botT, C2D_Color32(236, 239, 246, 255));
+        C2D_SceneBegin(botT);
+        for (int i = 0; i < 3; i++) {
+            C2D_DrawRectSolid(40, 40 + i * 50, 0.0f, 240, 40, i == cur ? COL_TB : COL_BORD);
+            iv_text(tb, labels[i], 110, 50 + i * 50, 0.55f, COL_TBTX);
+        }
+        iv_text(tb, msg, 12, 200, 0.42f, COL_TEXT);
+        C3D_FrameEnd(0);
+    }
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    C3D_FrameEnd(0);
+    C2D_TextBufDelete(tb);
+    ui_dirty = 1;
+}
+
+/* X: 画面内の画像を選んでいればそのメニュー、なければ URL 入力 */
+static void press_x(void) {
+    if (sel_img >= 0) {
+        int nb = nll > 0 ? lls[nll - 1].last : 0;
+        for (int b = 0; b < nb; b++) {
+            if (boxes[b].kind != BK_IMG || doc.items[boxes[b].item].a != sel_img) continue;
+            float top = boxes[b].y * zoom - pany, bot = (boxes[b].y + boxes[b].h) * zoom - pany;
+            if (bot > 0 && top < 480.0f) { image_menu(sel_img); return; }
+            break;
+        }
+    }
+    prompt_url();
 }
 
 /* ハンバーガーメニューのオーバーレイ描画 */
@@ -3080,7 +3329,7 @@ int main(void) {
 
             if ((kd & KEY_A) && sel >= 0 && sel < doc.nlinks) open_link(sel);
             if ((kd & KEY_B) && hpos > 0) go_hist(hpos - 1);
-            if (kd & KEY_X) prompt_url();
+            if (kd & KEY_X) press_x();
             if (kd & KEY_Y) reload_page();
         } else {
             if (kd & KEY_B) {
