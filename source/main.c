@@ -102,7 +102,6 @@ static float baseH = 30.0f;
 static float S0 = 0.53f;
 static float zoom = DEFAULT_ZOOM, panx, pany;
 static int sel = -1;
-static int sel_img = -1; /* 十字で選んでいる画像 */
 static int show_bar = 1;
 static int ui_dirty = 1;
 
@@ -1136,7 +1135,6 @@ static void install_doc(Doc *nd, const char *url) {
     last_img_err[0] = 0;
     ist = calloc((size_t)(nist ? nist : 1), sizeof(ImgSt));
     sel = -1;
-    sel_img = -1;
     layout();
     sync_cur_tab_state();
     ui_dirty = 1;
@@ -2294,7 +2292,6 @@ static void open_link(int lk) {
 
 static void tap_at(float cx, float cy) {
     int b = hit_box(cx, cy);
-    sel_img = -1;
     if (b < 0) { sel = -1; ui_dirty = 1; return; }
     const Box *bx = &boxes[b];
     const Item *it = &doc.items[bx->item];
@@ -2302,41 +2299,21 @@ static void tap_at(float cx, float cy) {
     if (it->link >= 0) { sel = it->link; open_link(it->link); }
 }
 
-/* 箱 b がカーソルの止まり先なら 1 (lk: リンク番号, img: 画像番号) */
-static int box_stop(int b, int *lk, int *img) {
-    const Box *bx = &boxes[b];
-    int l = doc.items[bx->item].link;
-    if (bx->kind == BK_IMG) { *lk = l; *img = doc.items[bx->item].a; return 1; }
-    if (l >= 0 && l < doc.nlinks && lfb[l] == b) { *lk = l; *img = -1; return 1; }
-    return 0;
-}
-
 static void select_link(int dir) {
-    int nb = nll > 0 ? lls[nll - 1].last : 0;
-    if (nb <= 0) return;
-    int cur = -1, lk, img;
-    if (sel_img >= 0) {
-        for (int b = 0; b < nb; b++)
-            if (boxes[b].kind == BK_IMG && doc.items[boxes[b].item].a == sel_img) { cur = b; break; }
-    } else if (sel >= 0 && sel < doc.nlinks) {
-        cur = lfb[sel];
-    }
-    int b;
-    if (cur >= 0) {
-        b = cur + dir;
-    } else { /* 何も選んでいなければ、画面の先頭から */
+    if (doc.nlinks == 0) return;
+    int n = sel;
+    if (n < 0) {
         float wy = pany / zoom;
-        for (b = 0; b < nb && boxes[b].y < wy; b++) {}
-        if (b >= nb) b = dir > 0 ? 0 : nb - 1;
-        dir = 1;
+        n = -1;
+        for (int i = 0; i < doc.nlinks; i++)
+            if (lfb[i] >= 0 && boxes[lfb[i]].y >= wy) { n = i; break; }
+        if (n < 0) n = dir > 0 ? 0 : doc.nlinks - 1;
+        if (lfb[n] >= 0) { sel = n; focus_box(lfb[n]); ui_dirty = 1; return; }
     }
-    for (; b >= 0 && b < nb; b += dir) {
-        if (!box_stop(b, &lk, &img)) continue;
-        sel = lk;
-        sel_img = img;
-        focus_box(b);
-        ui_dirty = 1;
-        return;
+    for (int k = 0; k < doc.nlinks; k++) {
+        n += dir;
+        if (n < 0 || n >= doc.nlinks) return;
+        if (lfb[n] >= 0) { sel = n; focus_box(lfb[n]); ui_dirty = 1; return; }
     }
 }
 
@@ -2407,7 +2384,7 @@ static void draw_page(int bottom) {
                     C2D_DrawImageAt(s->im, sx, sy, 0.0f, NULL, sw / s->sub.width, sh / s->sub.height);
                 else
                     C2D_DrawRectSolid(sx, sy, 0.0f, sw, sh, COL_PH);
-                if (it->a == sel_img || (sel_img < 0 && it->link >= 0 && it->link == sel)) {
+                if (it->link >= 0 && it->link == sel) {
                     C2D_DrawRectSolid(sx, sy, 0.0f, sw, 2, COL_LINK);
                     C2D_DrawRectSolid(sx, sy + sh - 2, 0.0f, sw, 2, COL_LINK);
                     C2D_DrawRectSolid(sx, sy, 0.0f, 2, sh, COL_LINK);
@@ -2933,18 +2910,18 @@ static void image_menu(int idx) {
     ui_dirty = 1;
 }
 
-/* X: 画面内の画像を選んでいればそのメニュー、なければ URL 入力 */
-static void press_x(void) {
-    if (sel_img >= 0) {
-        int nb = nll > 0 ? lls[nll - 1].last : 0;
-        for (int b = 0; b < nb; b++) {
-            if (boxes[b].kind != BK_IMG || doc.items[boxes[b].item].a != sel_img) continue;
-            float top = boxes[b].y * zoom - pany, bot = (boxes[b].y + boxes[b].h) * zoom - pany;
-            if (bot > 0 && top < 480.0f) { image_menu(sel_img); return; }
-            break;
+#define LONG_PRESS_MS 500
+
+/* 画面上の位置(cx, cy)にある画像の番号。無ければ -1 */
+static int image_at(float cx, float cy) {
+    float wx = (cx - origin_x()) / zoom, wy = (cy + pany) / zoom;
+    for (int l = line_at(wy); l < nll && lls[l].y <= wy; l++)
+        for (int b = lls[l].first; b < lls[l].last; b++) {
+            const Box *bx = &boxes[b];
+            if (bx->kind == BK_IMG && wx >= bx->x && wx <= bx->x + bx->w && wy >= bx->y && wy <= bx->y + bx->h)
+                return doc.items[bx->item].a;
         }
-    }
-    prompt_url();
+    return -1;
 }
 
 /* ハンバーガーメニューのオーバーレイ描画 */
@@ -3300,6 +3277,7 @@ int main(void) {
 
     int touching = 0, tbtn = -1, startX = 0, startY = 0, lastX = 0, lastY = 0;
     int top_edge_swipe = 0;
+    u64 touch_start = 0;
     float moved = 0;
 
     while (aptMainLoop()) {
@@ -3329,7 +3307,7 @@ int main(void) {
 
             if ((kd & KEY_A) && sel >= 0 && sel < doc.nlinks) open_link(sel);
             if ((kd & KEY_B) && hpos > 0) go_hist(hpos - 1);
-            if (kd & KEY_X) press_x();
+            if (kd & KEY_X) prompt_url();
             if (kd & KEY_Y) reload_page();
         } else {
             if (kd & KEY_B) {
@@ -3343,6 +3321,7 @@ int main(void) {
             touchPosition tp;
             hidTouchRead(&tp);
             touching = 1;
+            touch_start = osGetTime();
             startX = lastX = tp.px;
             startY = lastY = tp.py;
             moved = 0;
@@ -3368,6 +3347,18 @@ int main(void) {
                 pressed = hit_button(tp.px, tp.py) == tbtn ? tbtn : -1;
             }
             lastX = tp.px; lastY = tp.py;
+
+            /* 動かさずに押し続けたら画像メニュー */
+            if (touching && tbtn < 0 && menu_mode == MENU_NONE && moved <= 8.0f &&
+                osGetTime() - touch_start >= LONG_PRESS_MS) {
+                int img = image_at((float)lastX + 40.0f, (float)lastY + 240.0f);
+                touch_start = ~0ULL >> 1; /* 同じ指では一度だけ */
+                if (img >= 0) {
+                    touching = 0;
+                    top_edge_swipe = 0;
+                    image_menu(img);
+                }
+            }
         }
         if ((ku & KEY_TOUCH) && touching) {
             touching = 0;
