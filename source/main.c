@@ -17,8 +17,10 @@
 #include "stb_image.h"
 #include "html.h"
 #include "charset.h"
+#include "jsengine.h"
 
 u32 __ctru_heap_size = 48 * 1024 * 1024;
+u32 __stacksize__ = 256 * 1024; /* 標準の 32KB では JavaScript エンジンに足りない */
 
 #define W0 440.0f
 #define CANVAS_W 400.0f
@@ -1939,6 +1941,49 @@ static void kbd_line(const char *s, int cur, float x, float y, float maxw, float
     }
 }
 
+/* ---------- ページの入力欄とのリアルタイム同期 ---------- */
+static int live_idx = -1; /* 入力中の doc.inputs の番号。-1: URL 欄など */
+
+/* 入力欄の値を差し替え、次の描画で文字を作り直させる */
+static void set_input_value(int idx, const char *v) {
+    Input *in = &doc.inputs[idx];
+    if (in->value && strcmp(in->value, v) == 0) return;
+    char *nv = strdup(v);
+    if (!nv) return;
+    free(in->value);
+    in->value = nv;
+    for (int b = 0; b < nboxes; b++)
+        if (boxes[b].kind == BK_INPUT && doc.items[boxes[b].item].a == idx) bpar[b] = 0;
+    /* 将来 JavaScript を載せる場合は、ここが input イベントを送る場所 */
+}
+
+static int live_box(void) {
+    for (int b = 0; b < nboxes; b++)
+        if (boxes[b].kind == BK_INPUT && doc.items[boxes[b].item].a == live_idx) return b;
+    return -1;
+}
+
+/* 入力中の欄が上画面の上寄りに来るようにする(下に余白を残す) */
+static void live_scroll(void) {
+    int b = live_box();
+    if (b < 0) return;
+    float cw = W0 * zoom;
+    pany = boxes[b].y * zoom - 60.0f;
+    if (cw > CANVAS_W) panx = boxes[b].x * zoom - 40.0f; /* 上画面の左端は下画面より外側 */
+    clamp_pan();
+}
+
+static void live_highlight(void) {
+    int b = live_box();
+    if (b < 0) return;
+    float x = boxes[b].x * zoom + origin_x(), y = boxes[b].y * zoom - pany;
+    float w = boxes[b].w * zoom, h = boxes[b].h * zoom;
+    C2D_DrawRectSolid(x - 2, y - 2, 0.0f, w + 4, 2, COL_KBACC);
+    C2D_DrawRectSolid(x - 2, y + h, 0.0f, w + 4, 2, COL_KBACC);
+    C2D_DrawRectSolid(x - 2, y, 0.0f, 2, h, COL_KBACC);
+    C2D_DrawRectSolid(x + w, y, 0.0f, 2, h, COL_KBACC);
+}
+
 static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
     if (!out || sz < 8) return 0;
 
@@ -2121,6 +2166,12 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
             }
         }
 
+        if (live_idx >= 0) {
+            char now[512];
+            snprintf(now, sizeof now, "%s%s", buf, tail);
+            set_input_value(live_idx, now);
+        }
+
         /* 描画フレーム */
         char disp[520];
         snprintf(disp, sizeof disp, "%s|%s", buf, tail);
@@ -2134,14 +2185,16 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
         C2D_TextBufClear(kbdBuf);
         page = num ? num + 1 : (shift ? 1 : 0);
 
-        /* 上画面: ページを暗くして、入力中の文字列を全部カードに出す */
-        {
-            int lines = kbd_wrapped(disp, 0, 0, 356.0f, 0.62f, 20.0f, 9, 0, cur);
-            float ch = 36.0f + lines * 20.0f;
-            C2D_DrawRectSolid(0.0f, 0.0f, 0.0f, 400.0f, 240.0f, COL_KBDIM);
-            kbd_round(10.0f, 10.0f, 380.0f, ch, 8, COL_KBKEY);
-            kbd_label(10.0f, 12.0f, 380.0f, 20.0f, (hint && *hint) ? hint : "URL・検索ワード", COL_KBACC, 0.45f);
-            kbd_wrapped(disp, 22.0f, 34.0f, 356.0f, 0.62f, 20.0f, 9, 1, cur);
+        /* 上画面はページをそのまま表示する。URL 欄などは長くても確認できるよう、
+           上端に細いアドレスバーを重ねる(最大3行) */
+        if (live_idx >= 0) {
+            live_highlight();
+        } else {
+            int lines = kbd_wrapped(disp, 0, 0, 376.0f, 0.55f, 17.0f, 3, 0, cur);
+            float bh = 8.0f + lines * 17.0f;
+            C2D_DrawRectSolid(0.0f, 0.0f, 0.0f, 400.0f, bh + 4.0f, COL_KBBG);
+            kbd_round(4.0f, 2.0f, 392.0f, bh, 6, COL_KBKEY);
+            kbd_wrapped(disp, 12.0f, 6.0f, 376.0f, 0.55f, 17.0f, 3, 1, cur);
         }
 
         C2D_TargetClear(botT, COL_KBBG);
@@ -2209,11 +2262,54 @@ static int ask_text(char *out, size_t sz, const char *init, const char *hint) {
     hidScanInput();
     ui_dirty = 1;
 
-    if (result && buf[0]) {
+    /* ページの入力欄は、空にして確定することもできる */
+    if (result && (buf[0] || live_idx >= 0)) {
         snprintf(out, sz, "%s", buf);
         return 1;
     }
     return 0;
+}
+
+/* ---------- JavaScript の動作確認 ----------
+   URL 欄に jstest で自己診断、js:コード で1行実行 */
+static void html_escape(char *dst, size_t dsz, const char *src) {
+    size_t k = 0;
+    for (; *src && k + 8 < dsz; src++) {
+        const char *e = *src == '<' ? "&lt;" : *src == '>' ? "&gt;" : *src == '&' ? "&amp;" : *src == '\n' ? "<br>" : NULL;
+        if (e) k += (size_t)snprintf(dst + k, dsz - k, "%s", e);
+        else dst[k++] = *src;
+    }
+    dst[k] = 0;
+}
+
+static void show_js_page(const char *code) {
+    static const char *tests[] = {
+        "1+2*3",
+        "[1,2,3].map(x=>x*x).join(',')",
+        "console.log('こんにちは'); 'ok'",
+        "/a(\\d+)/.exec('a42')[1]",
+        "function f(){f()} f()",
+        "let s=0; for(let i=0;i<300000;i++) s+=i; s",
+    };
+    static char page[4000];
+    char out[300], esc_in[200], esc_out[500];
+    int n = code ? 1 : (int)(sizeof tests / sizeof tests[0]);
+    size_t k = (size_t)snprintf(page, sizeof page, "<h2>JavaScript テスト</h2>");
+    for (int i = 0; i < n && k + 800 < sizeof page; i++) {
+        const char *c = code ? code : tests[i];
+        u64 t0 = osGetTime();
+        js_run(c, out, sizeof out);
+        unsigned ms = (unsigned)(osGetTime() - t0);
+        html_escape(esc_in, sizeof esc_in, c);
+        html_escape(esc_out, sizeof esc_out, out);
+        k += (size_t)snprintf(page + k, sizeof page - k, "<p><b>%s</b><br>→ %s (%u ms)</p>", esc_in, esc_out, ms);
+    }
+    Doc nd;
+    doc_init(&nd);
+    doc_parse(&nd, page, "http://localhost/");
+    install_doc(&nd, "");
+    default_view();
+    sync_cur_tab_state();
 }
 
 static void go_input(const char *in) {
@@ -2224,6 +2320,8 @@ static void go_input(const char *in) {
         show_welcome_page();
         return;
     }
+    if (strcasecmp(in, "jstest") == 0) { show_js_page(NULL); return; }
+    if (strncasecmp(in, "js:", 3) == 0) { show_js_page(in + 3); return; }
 
     char url[URL_MAX];
     if (strstr(in, "://")) { navigate(in, NULL); return; }
@@ -2264,19 +2362,20 @@ static void submit_form(int form, int submit_input) {
     navigate(url, post ? body : NULL);
 }
 
-static void invalidate_input(int idx) {
-    for (int b = 0; b < nboxes; b++)
-        if (boxes[b].kind == BK_INPUT && doc.items[boxes[b].item].a == idx) bpar[b] = 0;
-}
-
 static void activate_input(int idx) {
     Input *in = &doc.inputs[idx];
     if (in->type == 'T' || in->type == 'P') {
-        char buf[400];
-        if (!ask_text(buf, sizeof buf, in->value, in->name && in->name[0] ? in->name : "入力")) return;
-        free(in->value);
-        in->value = strdup(buf);
-        invalidate_input(idx);
+        char buf[512];
+        char *before = strdup(in->value ? in->value : ""); /* 中止したら戻す */
+        if (!before) return;
+        live_idx = idx;
+        live_scroll();
+        int ok = ask_text(buf, sizeof buf, before, in->name && in->name[0] ? in->name : "入力");
+        live_idx = -1;
+        set_input_value(idx, ""); /* 値を一度変えて、通常の表示で作り直させる */
+        set_input_value(idx, ok ? buf : before);
+        free(before);
+        if (!ok || !buf[0]) return;
         int cnt = 0;
         for (int i = 0; i < doc.ninputs; i++)
             if (doc.inputs[i].form == in->form && (doc.inputs[i].type == 'T' || doc.inputs[i].type == 'P')) cnt++;
@@ -2339,6 +2438,19 @@ static const char *box_string(int b, char *tmp, size_t tsz) {
     size_t k = 0;
     float w = 0;
     int masked = in->type == 'P';
+    if ((int)doc.items[bx->item].a == live_idx) {
+        float total = 0;
+        int l;
+        for (const char *p = v; *p; p += l) {
+            unsigned cp = utf8_dec(p, &l);
+            total += cp_width(masked ? '*' : cp) * sz;
+        }
+        while (*v && total > avail) {
+            unsigned cp = utf8_dec(v, &l);
+            total -= cp_width(masked ? '*' : cp) * sz;
+            v += l;
+        }
+    }
     for (const char *p = v; *p && k + 5 < tsz;) {
         int l;
         unsigned cp = utf8_dec(p, &l);
