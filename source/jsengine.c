@@ -2,6 +2,8 @@
 #include "quickjs.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include "dom_js.h"
 #ifdef __3DS__
 #include <3ds.h>
 static unsigned long long now_ms(void) { return osGetTime(); }
@@ -75,4 +77,72 @@ int js_run(const char *code, char *out, size_t outsz) {
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
     return ok;
+}
+
+/* ---------- ページ ---------- */
+static JSRuntime *page_rt;
+static JSContext *page_ctx;
+static JsRun page_run; /* 時間切れの判定に deadline だけ使う */
+
+int js_page_active(void) { return page_ctx != NULL; }
+
+void js_page_close(void) {
+    if (page_ctx) JS_FreeContext(page_ctx);
+    if (page_rt) JS_FreeRuntime(page_rt);
+    page_ctx = NULL;
+    page_rt = NULL;
+}
+
+/* DOM_JS の関数を文字列の引数で呼ぶ(値をコードに埋め込まないので引用符で壊れない) */
+static JSValue page_call(const char *name, const char *a, const char *b) {
+    page_run.deadline = now_ms() + JS_TIME_LIMIT;
+    JSValue g = JS_GetGlobalObject(page_ctx);
+    JSValue f = JS_GetPropertyStr(page_ctx, g, name);
+    JSValue args[2];
+    int n = 0;
+    if (a) args[n++] = JS_NewString(page_ctx, a);
+    if (b) args[n++] = JS_NewString(page_ctx, b);
+    JSValue r = JS_Call(page_ctx, f, g, n, args);
+    while (n) JS_FreeValue(page_ctx, args[--n]);
+    JS_FreeValue(page_ctx, f);
+    JS_FreeValue(page_ctx, g);
+    if (JS_IsException(r)) JS_FreeValue(page_ctx, JS_GetException(page_ctx));
+    return r;
+}
+
+int js_page_open(const char *html) {
+    js_page_close();
+    page_rt = JS_NewRuntime();
+    if (!page_rt) return 0;
+    JS_SetMemoryLimit(page_rt, JS_MEM_LIMIT);
+    JS_SetMaxStackSize(page_rt, JS_STACK_LIMIT);
+    JS_SetInterruptHandler(page_rt, on_interrupt, &page_run);
+    page_ctx = JS_NewContext(page_rt);
+    if (!page_ctx) { js_page_close(); return 0; }
+    page_run.deadline = now_ms() + JS_TIME_LIMIT;
+    JSValue v = JS_Eval(page_ctx, DOM_JS, strlen(DOM_JS), "<dom>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(v)) { js_page_close(); return 0; }
+    JS_FreeValue(page_ctx, v);
+    JS_FreeValue(page_ctx, page_call("__load", html, NULL));
+    return 1;
+}
+
+void js_page_set_value(const char *id, const char *value) {
+    if (page_ctx) JS_FreeValue(page_ctx, page_call("__setValue", id, value));
+}
+
+void js_page_event(const char *id, const char *type) {
+    if (page_ctx) JS_FreeValue(page_ctx, page_call("__event", id, type));
+}
+
+char *js_page_render(void) {
+    if (!page_ctx) return NULL;
+    JSValue r = page_call("__render", NULL, NULL);
+    char *out = NULL;
+    if (JS_IsString(r)) {
+        const char *s = JS_ToCString(page_ctx, r);
+        if (s) { out = strdup(s); JS_FreeCString(page_ctx, s); }
+    }
+    JS_FreeValue(page_ctx, r);
+    return out;
 }

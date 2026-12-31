@@ -1130,7 +1130,10 @@ static void sync_cur_tab_state(void) {
     save_tabs_file();
 }
 
+static int js_reinstall; /* 1: JavaScript の書き換えによる読み直し(状態を残す) */
+
 static void install_doc(Doc *nd, const char *url) {
+    if (!js_reinstall) js_page_close(); /* 別のページに移ったら JS の状態を捨てる */
     free_images();
     doc_free(&doc);
     doc = *nd;
@@ -2312,6 +2315,8 @@ static void show_js_page(const char *code) {
     sync_cur_tab_state();
 }
 
+static void show_js_test_page(void);
+
 static void go_input(const char *in) {
     while (isspace((unsigned char)*in)) in++;
     if (!*in) return;
@@ -2322,6 +2327,7 @@ static void go_input(const char *in) {
     }
     if (strcasecmp(in, "jstest") == 0) { show_js_page(NULL); return; }
     if (strncasecmp(in, "js:", 3) == 0) { show_js_page(in + 3); return; }
+    if (strcasecmp(in, "jspage") == 0) { show_js_test_page(); return; }
 
     char url[URL_MAX];
     if (strstr(in, "://")) { navigate(in, NULL); return; }
@@ -2362,6 +2368,59 @@ static void submit_form(int form, int submit_input) {
     navigate(url, post ? body : NULL);
 }
 
+/* ---------- JavaScript テストページ(URL 欄に jspage) ---------- */
+static const char JS_TEST_PAGE[] =
+    "<h2>JSページテスト</h2>"
+    "<p id=\"msg\">まだ押していません</p>"
+    "<p><input type=\"text\" id=\"who\" name=\"who\" size=\"16\"> "
+    "<input type=\"button\" id=\"hello\" name=\"hello\" value=\"あいさつ\"></p>"
+    "<p><input type=\"button\" id=\"add\" name=\"add\" value=\"数える\" onclick=\"count()\"></p>"
+    "<p id=\"num\">0</p>"
+    "<script>"
+    "var n = 0;"
+    "function count() { n++; document.getElementById('num').textContent = n; }"
+    "document.getElementById('hello').addEventListener('click', function () {"
+    "  var w = document.getElementById('who').value;"
+    "  document.getElementById('msg').textContent = 'こんにちは、' + (w || '名無し') + 'さん';"
+    "  console.log('click: ' + w);"
+    "});"
+    "console.log('読み込みOK');"
+    "</script>";
+
+/* JavaScript 側の HTML を読み直して表示する。表示位置はそのまま */
+static void js_page_refresh(void) {
+    char *html = js_page_render();
+    if (!html) return;
+    float z = zoom, x = panx, y = pany;
+    Doc nd;
+    doc_init(&nd);
+    doc_parse(&nd, html, "http://localhost/");
+    js_reinstall = 1;
+    install_doc(&nd, "");
+    js_reinstall = 0;
+    zoom = z; panx = x; pany = y;
+    clamp_pan();
+    sync_cur_tab_state();
+    free(html);
+}
+
+static void show_js_test_page(void) {
+    if (!js_page_open(JS_TEST_PAGE)) return;
+    default_view();
+    js_page_refresh();
+}
+
+/* ボタンが押された: 入力欄の中身を渡してから click を発火する */
+static void js_click(const char *id) {
+    for (int i = 0; i < doc.ninputs; i++) {
+        const Input *in = &doc.inputs[i];
+        if ((in->type == 'T' || in->type == 'P') && in->name && in->name[0])
+            js_page_set_value(in->name, in->value ? in->value : "");
+    }
+    js_page_event(id, "click");
+    js_page_refresh();
+}
+
 static void activate_input(int idx) {
     Input *in = &doc.inputs[idx];
     if (in->type == 'T' || in->type == 'P') {
@@ -2380,6 +2439,8 @@ static void activate_input(int idx) {
         for (int i = 0; i < doc.ninputs; i++)
             if (doc.inputs[i].form == in->form && (doc.inputs[i].type == 'T' || doc.inputs[i].type == 'P')) cnt++;
         if (in->form >= 0 && cnt == 1) submit_form(in->form, -1);
+    } else if (in->type == 'B' && js_page_active() && in->name && in->name[0]) {
+        js_click(in->name); /* 今は name と id が同じボタンだけ */
     } else if (in->type == 'S' || in->type == 'I') {
         submit_form(in->form, idx);
     }
