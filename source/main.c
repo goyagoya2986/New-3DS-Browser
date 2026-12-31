@@ -42,24 +42,27 @@ u32 __ctru_heap_size = 48 * 1024 * 1024;
 #define COOKIE_FILE "sdmc:/3ds/3dsbrowser/cookies.txt"
 #define BOOK_FILE "sdmc:/3ds/3dsbrowser/bookmarks.txt"
 
-#define COL_BG    C2D_Color32(255, 255, 255, 255)
-#define COL_TEXT  C2D_Color32(20, 20, 20, 255)
-#define COL_LINK  C2D_Color32(0, 70, 200, 255)
-#define COL_SELBG C2D_Color32(255, 235, 140, 255)
-#define COL_BAR   C2D_Color32(150, 150, 150, 255)
-#define COL_PH    C2D_Color32(225, 225, 225, 255)
-#define COL_BORD  C2D_Color32(110, 110, 110, 255)
-#define COL_FIELD C2D_Color32(255, 255, 255, 255)
-#define COL_BTNBG C2D_Color32(228, 232, 240, 255)
+static int dark_theme = 0; /* 1: ダークテーマ */
+#define COL_CARD (dark_theme ? C2D_Color32(40, 43, 50, 255) : C2D_Color32(255, 255, 255, 255))
+#define COL_PAGE (dark_theme ? C2D_Color32(28, 30, 36, 255) : C2D_Color32(236, 239, 246, 255))
+#define COL_BG     (dark_theme ? C2D_Color32(24,26,30, 255) : C2D_Color32(255,255,255, 255))
+#define COL_TEXT   (dark_theme ? C2D_Color32(222,224,228, 255) : C2D_Color32(20,20,20, 255))
+#define COL_LINK   (dark_theme ? C2D_Color32(120,175,255, 255) : C2D_Color32(0,70,200, 255))
+#define COL_SELBG  (dark_theme ? C2D_Color32(96,80,20, 255) : C2D_Color32(255,235,140, 255))
+#define COL_BAR    (dark_theme ? C2D_Color32(110,112,120, 255) : C2D_Color32(150,150,150, 255))
+#define COL_PH     (dark_theme ? C2D_Color32(52,55,62, 255) : C2D_Color32(225,225,225, 255))
+#define COL_BORD   (dark_theme ? C2D_Color32(90,94,104, 255) : C2D_Color32(110,110,110, 255))
+#define COL_FIELD  (dark_theme ? C2D_Color32(40,43,50, 255) : C2D_Color32(255,255,255, 255))
+#define COL_BTNBG  (dark_theme ? C2D_Color32(52,57,68, 255) : C2D_Color32(228,232,240, 255))
 #define COL_TB    C2D_Color32(55, 70, 110, 255)
 #define COL_TBP   C2D_Color32(30, 40, 75, 255)
 #define COL_TBTX  C2D_Color32(255, 255, 255, 255)
 #define COL_DANGER C2D_Color32(185, 50, 50, 255)
-#define COL_KBBG   C2D_Color32(209, 213, 222, 255)
-#define COL_KBKEY  C2D_Color32(255, 255, 255, 255)
-#define COL_KBSUB  C2D_Color32(172, 179, 193, 255)
-#define COL_KBDARK C2D_Color32(135, 140, 152, 255)
-#define COL_KBINK  C2D_Color32(24, 27, 34, 255)
+#define COL_KBBG   (dark_theme ? C2D_Color32(30,32,38, 255) : C2D_Color32(209,213,222, 255))
+#define COL_KBKEY  (dark_theme ? C2D_Color32(70,74,84, 255) : C2D_Color32(255,255,255, 255))
+#define COL_KBSUB  (dark_theme ? C2D_Color32(52,56,66, 255) : C2D_Color32(172,179,193, 255))
+#define COL_KBDARK (dark_theme ? C2D_Color32(100,105,118, 255) : C2D_Color32(135,140,152, 255))
+#define COL_KBINK  (dark_theme ? C2D_Color32(235,237,242, 255) : C2D_Color32(24,27,34, 255))
 #define COL_KBACC  C2D_Color32(10, 110, 240, 255)
 #define COL_KBDIM  C2D_Color32(15, 20, 30, 140)
 #define COL_OK    C2D_Color32(35, 130, 70, 255)
@@ -2575,7 +2578,7 @@ static void hv_rows(C2D_TextBuf tb, int scroll, int height, float ox, float oy, 
     for (; i < n_saved_hist && i * HV_ROW < scroll + height; i++) {
         float y = oy + i * HV_ROW - scroll;
         C2D_DrawRectSolid(ox + 4, y + 1, 0.0f, 312, HV_ROW - 2,
-                          i == sel ? C2D_Color32(200, 220, 255, 255) : C2D_Color32(255, 255, 255, 255));
+                          i == sel ? (dark_theme ? C2D_Color32(50, 70, 110, 255) : C2D_Color32(200, 220, 255, 255)) : COL_CARD);
         char title[64], url[64];
         shorten(title, sizeof title, saved_hist[i].title, 30);
         shorten(url, sizeof url, saved_hist[i].url, 44);
@@ -2666,7 +2669,7 @@ static int show_history(char *out, size_t outsz) {
 
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         C2D_TextBufClear(tb);
-        u32 bg = C2D_Color32(236, 239, 246, 255);
+        u32 bg = COL_PAGE;
         C2D_TargetClear(topT, bg);
         C2D_SceneBegin(topT);
         hv_rows(tb, scroll, HV_TOP_H, 40.0f, HV_TOP_Y, sel);
@@ -2685,7 +2688,7 @@ static int show_history(char *out, size_t outsz) {
         hv_text(tb, "すべて削除", 46, HV_BOT_H + 10, 0.48f, COL_TBTX);
         hv_text(tb, "戻る", 224, HV_BOT_H + 10, 0.48f, COL_TBTX);
         if (confirm) {
-            C2D_DrawRectSolid(20, 50, 0.0f, 280, 110, C2D_Color32(255, 255, 255, 255));
+            C2D_DrawRectSolid(20, 50, 0.0f, 280, 110, COL_CARD);
             hv_text(tb, "履歴をすべて削除しますか？", 40, 64, 0.55f, COL_TEXT);
             hv_text(tb, "元に戻せません", 40, 92, 0.45f, COL_DANGER);
             hv_text(tb, "A: 削除    B: 撤回", 40, 128, 0.55f, COL_TEXT);
@@ -2895,7 +2898,7 @@ static void image_menu(int idx) {
             C2D_DrawImageAt(ist[idx].im, 200 - ist[idx].sub.width * sc / 2, 120 - ist[idx].sub.height * sc / 2,
                             0.0f, NULL, sc, sc);
         }
-        C2D_TargetClear(botT, C2D_Color32(236, 239, 246, 255));
+        C2D_TargetClear(botT, COL_PAGE);
         C2D_SceneBegin(botT);
         for (int i = 0; i < 3; i++) {
             C2D_DrawRectSolid(40, 40 + i * 50, 0.0f, 240, 40, i == cur ? COL_TB : COL_BORD);
@@ -2924,12 +2927,29 @@ static int image_at(float cx, float cy) {
     return -1;
 }
 
+/* ---------- テーマ ---------- */
+#define THEME_FILE DATA_DIR "/theme.txt"
+static void load_theme(void) {
+    FILE *fp = fopen(THEME_FILE, "r");
+    if (!fp) return;
+    dark_theme = fgetc(fp) == '1';
+    fclose(fp);
+}
+
+static void toggle_theme(void) {
+    dark_theme = !dark_theme;
+    ensure_data_dir();
+    FILE *fp = fopen(THEME_FILE, "w");
+    if (fp) { fputc(dark_theme ? '1' : '0', fp); fclose(fp); }
+    ui_dirty = 1;
+}
+
 /* ハンバーガーメニューのオーバーレイ描画 */
 static void draw_menu_overlay(void) {
     if (menu_mode == MENU_NONE) return;
     C2D_TextBufClear(menuBuf);
 
-    C2D_DrawRectSolid(10.0f, 8.0f, 0.0f, 300.0f, 186.0f, C2D_Color32(248, 250, 254, 252));
+    C2D_DrawRectSolid(10.0f, 8.0f, 0.0f, 300.0f, 186.0f, (dark_theme ? C2D_Color32(34, 36, 43, 252) : C2D_Color32(248, 250, 254, 252)));
     C2D_DrawRectSolid(10.0f, 8.0f, 0.0f, 300.0f, 24.0f, COL_TB);
     C2D_DrawRectSolid(10.0f, 8.0f, 0.0f, 300.0f, 1.0f, COL_BORD);
     C2D_DrawRectSolid(10.0f, 193.0f, 0.0f, 300.0f, 1.0f, COL_BORD);
@@ -2955,7 +2975,7 @@ static void draw_menu_overlay(void) {
     } else if (menu_mode == MENU_TABS) {
         for (int i = 0; i < MAX_TABS; i++) {
             float y = 36.0f + i * 25.0f;
-            u32 row_bg = (i == cur_tab) ? C2D_Color32(215, 228, 255, 255) : C2D_Color32(236, 239, 246, 255);
+            u32 row_bg = (i == cur_tab) ? (dark_theme ? C2D_Color32(50, 70, 110, 255) : C2D_Color32(215, 228, 255, 255)) : COL_PAGE;
             C2D_DrawRectSolid(18.0f, y, 0.0f, 246.0f, 22.0f, row_bg);
             char lbl[64], short_t[44];
             if (tabs[i].used) {
@@ -2980,7 +3000,7 @@ static void draw_menu_overlay(void) {
         for (int r = 0; r < 4 && book_scroll + r < n_books; r++) {
             float y = 38.0f + r * 30.0f;
             C2D_DrawRectSolid(18.0f, y, 0.0f, 284.0f, 26.0f,
-                              book_delete ? C2D_Color32(255, 225, 225, 255) : C2D_Color32(236, 239, 246, 255));
+                              book_delete ? (dark_theme ? C2D_Color32(90, 40, 40, 255) : C2D_Color32(255, 225, 225, 255)) : COL_PAGE);
             char stitle[56];
             shorten(stitle, sizeof stitle, books[book_scroll + r].title, 34);
             draw_menu_text(stitle, 22.0f, y + 6.0f, 0.42f, COL_LINK);
@@ -3005,7 +3025,8 @@ static void draw_menu_overlay(void) {
         else snprintf(mlbl, sizeof mlbl, "拡張メモリモードで再起動 (今 %uMB)", app_mem_bytes >> 20);
         draw_menu_btn(20.0f, 90.0f, 280.0f, 24.0f, mlbl, (is_new3ds || ext_mem_active) ? COL_BORD : COL_OK);
 
-        draw_menu_btn(20.0f, 116.0f, 280.0f, 24.0f, "Cookieをすべて削除", COL_DANGER);
+        draw_menu_btn(20.0f, 116.0f, 138.0f, 24.0f, "Cookie削除", COL_DANGER);
+        draw_menu_btn(162.0f, 116.0f, 138.0f, 24.0f, dark_theme ? "テーマ: ダーク" : "テーマ: ライト", COL_TB);
 
         char devinfo[80];
         snprintf(devinfo, sizeof devinfo, "機種判定: %s / 最大解像度: %dpx",
@@ -3098,7 +3119,7 @@ static int handle_menu_touch(int px, int py) {
                 reboot_into_extended_mode();
                 return 1;
             }
-            if (py >= 116 && py <= 140) { confirm_clear = 2; return 1; }
+            if (py >= 116 && py <= 140) { if (px < 160) confirm_clear = 2; else toggle_theme(); return 1; }
             if (py >= 166 && py <= 188) {
                 menu_mode = MENU_MAIN;
                 return 1;
@@ -3110,7 +3131,7 @@ static int handle_menu_touch(int px, int py) {
 
 static void draw_bar(void) {
     if (!show_bar) return;
-    C2D_DrawRectSolid(0, 240.0f - BAR_H, 0.0f, 320.0f, BAR_H, C2D_Color32(235, 238, 245, 255));
+    C2D_DrawRectSolid(0, 240.0f - BAR_H, 0.0f, 320.0f, BAR_H, COL_PAGE);
     C2D_DrawRectSolid(0, 240.0f - BAR_H, 0.0f, 320.0f, 1.0f, COL_BORD);
     C2D_DrawText(&tBar, C2D_WithColor, 4.0f, 240.0f - BAR_H + 1.0f, 0.0f, 0.38f, 0.38f, COL_TEXT);
     for (int i = 0; i < B_COUNT; i++) {
@@ -3244,6 +3265,7 @@ int main(void) {
     init_ui();
     load_history_file();
     load_books();
+    load_theme();
 
     doc_init(&doc);
     if (load_tabs_file()) {
